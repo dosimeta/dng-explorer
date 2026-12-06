@@ -62,6 +62,8 @@ const pipeState = {
 
 function compareModeLabel(mode) {
   switch (mode) {
+    case "julia_rcd": return "Pure-Julia (RCD)";
+    case "julia_hamilton_adams": return "Pure-Julia (Hamilton–Adams)";
     case "julia_bilinear": return "Pure-Julia (bilinear)";
     case "julia_malvar": return "Pure-Julia (malvar)";
     case "julia_half": return "Pure-Julia (half 2×2)";
@@ -72,10 +74,18 @@ function compareModeLabel(mode) {
 }
 
 function isJuliaCompare(mode) {
-  return mode === "julia_bilinear" || mode === "julia_malvar" || mode === "julia_half";
+  return (
+    mode === "julia_rcd" ||
+    mode === "julia_hamilton_adams" ||
+    mode === "julia_bilinear" ||
+    mode === "julia_malvar" ||
+    mode === "julia_half"
+  );
 }
 
 function juliaCompareDemosaic(mode) {
+  if (mode === "julia_rcd") return "rcd";
+  if (mode === "julia_hamilton_adams") return "hamilton_adams";
   if (mode === "julia_bilinear") return "bilinear";
   if (mode === "julia_malvar") return "malvar";
   if (mode === "julia_half") return "half";

@@ -477,7 +477,9 @@
               <div class="form-field">
                 <label for="pipe-demosaic">Demosaic Algorithm</label>
                 <select id="pipe-demosaic">
-                  <option value="malvar" selected>Malvar-He-Cutler 5×5 (Sharp)</option>
+                  <option value="malvar" selected>Malvar-He-Cutler 5×5 (Fast Sharp)</option>
+                  <option value="rcd">RCD Ratio-Corrected (Capture One Style)</option>
+                  <option value="hamilton_adams">Hamilton–Adams + Median (Adobe ACR Style)</option>
                   <option value="bilinear">Bilinear 3×3 (Educational)</option>
                   <option value="half">Half-Res 2×2 (Ultra-Fast)</option>
                 </select>
@@ -561,8 +563,10 @@
                 <label for="pipe-compare-mode">Compare Against</label>
                 <select id="pipe-compare-mode">
                   <option value="none" selected>Single View (Pure-Julia)</option>
-                  <option value="julia_bilinear">Pure-Julia: Bilinear (3×3)</option>
+                  <option value="julia_rcd">Pure-Julia: RCD (Capture One Style)</option>
+                  <option value="julia_hamilton_adams">Pure-Julia: Hamilton–Adams (ACR Style)</option>
                   <option value="julia_malvar">Pure-Julia: Malvar-He-Cutler (5×5)</option>
+                  <option value="julia_bilinear">Pure-Julia: Bilinear (3×3)</option>
                   <option value="julia_half">Pure-Julia: Half (2×2 Superpixel)</option>
                   <option value="libraw">LibRaw Reference (AHD)</option>
                   <option value="embedded">Embedded Camera JPEG</option>

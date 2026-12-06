@@ -502,7 +502,431 @@ function _demosaic_malvar(mosaic::Matrix{Float32}, pat::NTuple{4, UInt8})::Array
     return rgb
 end
 
-# --- Stage 4: Color Matrix Transform ---
+# Fast branch-free 9-element median sorting network (zero heap allocations)
+@inline function _swap2(a::Float32, b::Float32)
+    return a < b ? (a, b) : (b, a)
+end
+
+@inline function _median9(
+    x1::Float32, x2::Float32, x3::Float32,
+    x4::Float32, x5::Float32, x6::Float32,
+    x7::Float32, x8::Float32, x9::Float32,
+)::Float32
+    x2, x3 = _swap2(x2, x3); x5, x6 = _swap2(x5, x6); x8, x9 = _swap2(x8, x9)
+    x1, x2 = _swap2(x1, x2); x4, x5 = _swap2(x4, x5); x7, x8 = _swap2(x7, x8)
+    x2, x3 = _swap2(x2, x3); x5, x6 = _swap2(x5, x6); x8, x9 = _swap2(x8, x9)
+    x1, x4 = _swap2(x1, x4); x4, x7 = _swap2(x4, x7); x1, x4 = _swap2(x1, x4)
+    x2, x5 = _swap2(x2, x5); x5, x8 = _swap2(x5, x8); x2, x5 = _swap2(x2, x5)
+    x3, x6 = _swap2(x3, x6); x6, x9 = _swap2(x6, x9); x3, x6 = _swap2(x3, x6)
+    x3, x5 = _swap2(x3, x5); x5, x7 = _swap2(x5, x7); x3, x5 = _swap2(x3, x5)
+    return x5
+end
+
+# --- Stage 3d: Hamilton-Adams Directional + Color-Difference Median (Adobe DNG SDK / Classic ACR Style) ---
+
+function _ha_green_pass!(
+    G::Matrix{Float32},
+    mosaic::Matrix{Float32},
+    phase_to_ch::Matrix{Int},
+)
+    h, w = size(mosaic)
+    eps = 1.0f-5
+    Threads.@threads for c in 1:w
+        cp = ((c - 1) & 1) + 1
+        cm1 = _mirror_bayer(c - 1, w); cp1 = _mirror_bayer(c + 1, w)
+        cm2 = _mirror_bayer(c - 2, w); cp2 = _mirror_bayer(c + 2, w)
+        @inbounds for r in 1:h
+            ch = phase_to_ch[((r - 1) & 1) + 1, cp]
+            if ch == 2 || ch == 3
+                G[r, c] = mosaic[r, c]
+            else
+                rm1 = _mirror_bayer(r - 1, h); rp1 = _mirror_bayer(r + 1, h)
+                rm2 = _mirror_bayer(r - 2, h); rp2 = _mirror_bayer(r + 2, h)
+                c0 = mosaic[r, c]
+                gw = mosaic[r, cm1]; ge = mosaic[r, cp1]
+                gn = mosaic[rm1, c]; gs = mosaic[rp1, c]
+                cw = mosaic[r, cm2]; ce = mosaic[r, cp2]
+                cn = mosaic[rm2, c]; cs = mosaic[rp2, c]
+
+                dh = abs(gw - ge) + abs(2.0f0 * c0 - cw - ce)
+                dv = abs(gn - gs) + abs(2.0f0 * c0 - cn - cs)
+                gh = 0.5f0 * (gw + ge) + 0.25f0 * (2.0f0 * c0 - cw - ce)
+                gv = 0.5f0 * (gn + gs) + 0.25f0 * (2.0f0 * c0 - cn - cs)
+
+                wh = 1.0f0 / ((dh + eps) * (dh + eps))
+                wv = 1.0f0 / ((dv + eps) * (dv + eps))
+                g_est = (wh * gh + wv * gv) / (wh + wv)
+                G[r, c] = clamp(g_est, 0.0f0, 1.0f0)
+            end
+        end
+    end
+    return G
+end
+
+function _ha_chroma_pass!(
+    dR::Matrix{Float32},
+    dB::Matrix{Float32},
+    mosaic::Matrix{Float32},
+    G::Matrix{Float32},
+    phase_to_ch::Matrix{Int},
+)
+    h, w = size(mosaic)
+    eps = 1.0f-5
+    Threads.@threads for c in 1:w
+        cp = ((c - 1) & 1) + 1
+        cm1 = _mirror_bayer(c - 1, w); cp1 = _mirror_bayer(c + 1, w)
+        @inbounds for r in 1:h
+            ch = phase_to_ch[((r - 1) & 1) + 1, cp]
+            rm1 = _mirror_bayer(r - 1, h); rp1 = _mirror_bayer(r + 1, h)
+            g0 = G[r, c]
+            if ch == 1 # R site: R known, B via diagonal directional color-diff
+                dR[r, c] = mosaic[r, c] - g0
+                b_nw = mosaic[rm1, cm1]; g_nw = G[rm1, cm1]
+                b_se = mosaic[rp1, cp1]; g_se = G[rp1, cp1]
+                b_ne = mosaic[rm1, cp1]; g_ne = G[rm1, cp1]
+                b_sw = mosaic[rp1, cm1]; g_sw = G[rp1, cm1]
+                d_nw = abs(b_nw - b_se) + abs(2.0f0 * g0 - g_nw - g_se)
+                d_ne = abs(b_ne - b_sw) + abs(2.0f0 * g0 - g_ne - g_sw)
+                w_nw = 1.0f0 / ((d_nw + eps) * (d_nw + eps))
+                w_ne = 1.0f0 / ((d_ne + eps) * (d_ne + eps))
+                cd_nw = 0.5f0 * ((b_nw - g_nw) + (b_se - g_se))
+                cd_ne = 0.5f0 * ((b_ne - g_ne) + (b_sw - g_sw))
+                dB[r, c] = (w_nw * cd_nw + w_ne * cd_ne) / (w_nw + w_ne)
+            elseif ch == 4 # B site: B known, R via diagonal directional color-diff
+                dB[r, c] = mosaic[r, c] - g0
+                r_nw = mosaic[rm1, cm1]; g_nw = G[rm1, cm1]
+                r_se = mosaic[rp1, cp1]; g_se = G[rp1, cp1]
+                r_ne = mosaic[rm1, cp1]; g_ne = G[rm1, cp1]
+                r_sw = mosaic[rp1, cm1]; g_sw = G[rp1, cm1]
+                d_nw = abs(r_nw - r_se) + abs(2.0f0 * g0 - g_nw - g_se)
+                d_ne = abs(r_ne - r_sw) + abs(2.0f0 * g0 - g_ne - g_sw)
+                w_nw = 1.0f0 / ((d_nw + eps) * (d_nw + eps))
+                w_ne = 1.0f0 / ((d_ne + eps) * (d_ne + eps))
+                cd_nw = 0.5f0 * ((r_nw - g_nw) + (r_se - g_se))
+                cd_ne = 0.5f0 * ((r_ne - g_ne) + (r_sw - g_sw))
+                dR[r, c] = (w_nw * cd_nw + w_ne * cd_ne) / (w_nw + w_ne)
+            elseif ch == 2 # G1: R horizontal, B vertical
+                dR[r, c] = 0.5f0 * ((mosaic[r, cm1] - G[r, cm1]) + (mosaic[r, cp1] - G[r, cp1]))
+                dB[r, c] = 0.5f0 * ((mosaic[rm1, c] - G[rm1, c]) + (mosaic[rp1, c] - G[rp1, c]))
+            else # G2: R vertical, B horizontal
+                dR[r, c] = 0.5f0 * ((mosaic[rm1, c] - G[rm1, c]) + (mosaic[rp1, c] - G[rp1, c]))
+                dB[r, c] = 0.5f0 * ((mosaic[r, cm1] - G[r, cm1]) + (mosaic[r, cp1] - G[r, cp1]))
+            end
+        end
+    end
+    return nothing
+end
+
+function _ha_median_assemble!(
+    rgb::Array{Float32, 3},
+    G::Matrix{Float32},
+    dR::Matrix{Float32},
+    dB::Matrix{Float32},
+)
+    h, w = size(G)
+    Threads.@threads for c in 1:w
+        cm1 = max(1, c - 1); cp1 = min(w, c + 1)
+        @inbounds for r in 1:h
+            rm1 = max(1, r - 1); rp1 = min(h, r + 1)
+            g0 = G[r, c]
+            mdR = _median9(
+                dR[rm1, cm1], dR[rm1, c], dR[rm1, cp1],
+                dR[r,   cm1], dR[r,   c], dR[r,   cp1],
+                dR[rp1, cm1], dR[rp1, c], dR[rp1, cp1],
+            )
+            mdB = _median9(
+                dB[rm1, cm1], dB[rm1, c], dB[rm1, cp1],
+                dB[r,   cm1], dB[r,   c], dB[r,   cp1],
+                dB[rp1, cm1], dB[rp1, c], dB[rp1, cp1],
+            )
+            rgb[r, c, 1] = clamp(g0 + mdR, 0.0f0, 1.0f0)
+            rgb[r, c, 2] = g0
+            rgb[r, c, 3] = clamp(g0 + mdB, 0.0f0, 1.0f0)
+        end
+    end
+    return rgb
+end
+
+function _demosaic_hamilton_adams(mosaic::Matrix{Float32}, pat::NTuple{4, UInt8})::Array{Float32, 3}
+    h, w = size(mosaic)
+    phase_to_ch, _, _ = _cfa_phase_maps(pat)
+    G = Matrix{Float32}(undef, h, w)
+    dR = Matrix{Float32}(undef, h, w)
+    dB = Matrix{Float32}(undef, h, w)
+    rgb = Array{Float32, 3}(undef, h, w, 3)
+
+    _ha_green_pass!(G, mosaic, phase_to_ch)
+    _ha_chroma_pass!(dR, dB, mosaic, G, phase_to_ch)
+    _ha_median_assemble!(rgb, G, dR, dB)
+    return rgb
+end
+
+# --- Stage 3e: RCD — Ratio-Corrected Demosaicing (Sanz Rodriguez 2017; Capture One-Style Crisp Detail) ---
+
+function _rcd_lowpass_and_vh!(
+    LP::Matrix{Float32},
+    VH_raw::Matrix{Float32},
+    mosaic::Matrix{Float32},
+)
+    h, w = size(mosaic)
+    eps = 1.0f-10
+    # Step 1a: Bayer-balanced 3x3 low-pass filter [1 2 1; 2 4 2; 1 2 1] / 16
+    Threads.@threads for c in 1:w
+        cm1 = _mirror_bayer(c - 1, w); cp1 = _mirror_bayer(c + 1, w)
+        @inbounds for r in 1:h
+            rm1 = _mirror_bayer(r - 1, h); rp1 = _mirror_bayer(r + 1, h)
+            LP[r, c] = 0.0625f0 * (
+                4.0f0 * mosaic[r, c] +
+                2.0f0 * (mosaic[rm1, c] + mosaic[rp1, c] + mosaic[r, cm1] + mosaic[r, cp1]) +
+                mosaic[rm1, cm1] + mosaic[rm1, cp1] + mosaic[rp1, cm1] + mosaic[rp1, cp1]
+            )
+        end
+    end
+
+    # Step 1b: 5x5 V/H directional discrimination (Sanz Rodriguez RCD)
+    Threads.@threads for c in 1:w
+        cm1 = _mirror_bayer(c - 1, w); cp1 = _mirror_bayer(c + 1, w)
+        cm2 = _mirror_bayer(c - 2, w); cp2 = _mirror_bayer(c + 2, w)
+        @inbounds for r in 1:h
+            rm1 = _mirror_bayer(r - 1, h); rp1 = _mirror_bayer(r + 1, h)
+            rm2 = _mirror_bayer(r - 2, h); rp2 = _mirror_bayer(r + 2, h)
+            c0 = mosaic[r, c]
+
+            # Vertical and horizontal second-order cross-channel directional energy
+            v_cent = 4.0f0 * c0 - 2.0f0 * (mosaic[rm1, c] + mosaic[rp1, c]) - (mosaic[rm2, c] + mosaic[rp2, c])
+            v_left = mosaic[rm1, cm1] - 2.0f0 * mosaic[r, cm1] + mosaic[rp1, cm1]
+            v_rght = mosaic[rm1, cp1] - 2.0f0 * mosaic[r, cp1] + mosaic[rp1, cp1]
+            v_stat = max(eps, v_cent * v_cent + 0.5f0 * (v_left * v_left + v_rght * v_rght))
+
+            h_cent = 4.0f0 * c0 - 2.0f0 * (mosaic[r, cm1] + mosaic[r, cp1]) - (mosaic[r, cm2] + mosaic[r, cp2])
+            h_top  = mosaic[rm1, cm1] - 2.0f0 * mosaic[rm1, c] + mosaic[rm1, cp1]
+            h_bot  = mosaic[rp1, cm1] - 2.0f0 * mosaic[rp1, c] + mosaic[rp1, cp1]
+            h_stat = max(eps, h_cent * h_cent + 0.5f0 * (h_top * h_top + h_bot * h_bot))
+
+            # VH_raw close to 1.0 => vertical variation high => interpolate HORIZONTALLY
+            # VH_raw close to 0.0 => horizontal variation high => interpolate VERTICALLY
+            VH_raw[r, c] = v_stat / (v_stat + h_stat)
+        end
+    end
+    return nothing
+end
+
+function _rcd_smooth_vh!(VH::Matrix{Float32}, VH_raw::Matrix{Float32})
+    h, w = size(VH_raw)
+    Threads.@threads for c in 1:w
+        cm1 = max(1, c - 1); cp1 = min(w, c + 1)
+        @inbounds for r in 1:h
+            rm1 = max(1, r - 1); rp1 = min(h, r + 1)
+            VH[r, c] = 0.0625f0 * (
+                4.0f0 * VH_raw[r, c] +
+                2.0f0 * (VH_raw[rm1, c] + VH_raw[rp1, c] + VH_raw[r, cm1] + VH_raw[r, cp1]) +
+                VH_raw[rm1, cm1] + VH_raw[rm1, cp1] + VH_raw[rp1, cm1] + VH_raw[rp1, cp1]
+            )
+        end
+    end
+    return VH
+end
+
+function _rcd_green_pass!(
+    G::Matrix{Float32},
+    mosaic::Matrix{Float32},
+    LP::Matrix{Float32},
+    VH::Matrix{Float32},
+    phase_to_ch::Matrix{Int},
+)
+    h, w = size(mosaic)
+    eps = 1.0f-5
+    Threads.@threads for c in 1:w
+        cp = ((c - 1) & 1) + 1
+        cm1 = _mirror_bayer(c - 1, w); cp1 = _mirror_bayer(c + 1, w)
+        cm2 = _mirror_bayer(c - 2, w); cp2 = _mirror_bayer(c + 2, w)
+        cm3 = _mirror_bayer(c - 3, w); cp3 = _mirror_bayer(c + 3, w)
+        @inbounds for r in 1:h
+            ch = phase_to_ch[((r - 1) & 1) + 1, cp]
+            if ch == 2 || ch == 3
+                G[r, c] = mosaic[r, c]
+            else
+                rm1 = _mirror_bayer(r - 1, h); rp1 = _mirror_bayer(r + 1, h)
+                rm2 = _mirror_bayer(r - 2, h); rp2 = _mirror_bayer(r + 2, h)
+                rm3 = _mirror_bayer(r - 3, h); rp3 = _mirror_bayer(r + 3, h)
+
+                c0 = mosaic[r, c]
+                gn = mosaic[rm1, c]; gs = mosaic[rp1, c]
+                gw = mosaic[r, cm1]; ge = mosaic[r, cp1]
+                cn = mosaic[rm2, c]; cs = mosaic[rp2, c]
+                cw = mosaic[r, cm2]; ce = mosaic[r, cp2]
+
+                # One-sided directional gradients prevent halo/overshoot across sharp silhouettes
+                n_grad = eps + abs(gn - gs) + abs(c0 - cn) + abs(gn - mosaic[rm3, c]) +
+                         0.5f0 * abs(mosaic[rm1, cm1] - mosaic[rm1, cp1])
+                s_grad = eps + abs(gs - gn) + abs(c0 - cs) + abs(gs - mosaic[rp3, c]) +
+                         0.5f0 * abs(mosaic[rp1, cm1] - mosaic[rp1, cp1])
+                w_grad = eps + abs(gw - ge) + abs(c0 - cw) + abs(gw - mosaic[r, cm3]) +
+                         0.5f0 * abs(mosaic[rm1, cm1] - mosaic[rp1, cm1])
+                e_grad = eps + abs(ge - gw) + abs(c0 - ce) + abs(ge - mosaic[r, cp3]) +
+                         0.5f0 * abs(mosaic[rm1, cp1] - mosaic[rp1, cp1])
+
+                # Low-pass ratio correction term (stabilized in deep shadows)
+                lp0 = LP[r, c]
+                lp_n = LP[rm1, c]; lp_s = LP[rp1, c]
+                lp_w = LP[r, cm1]; lp_e = LP[r, cp1]
+
+                # Directional ratio-corrected estimates (blending additive & multiplicative via LP)
+                n_est = gn * (1.0f0 + clamp((lp0 - lp_n) / (lp_n + 0.05f0), -0.5f0, 0.5f0)) + 0.25f0 * (c0 - cn)
+                s_est = gs * (1.0f0 + clamp((lp0 - lp_s) / (lp_s + 0.05f0), -0.5f0, 0.5f0)) + 0.25f0 * (c0 - cs)
+                w_est = gw * (1.0f0 + clamp((lp0 - lp_w) / (lp_w + 0.05f0), -0.5f0, 0.5f0)) + 0.25f0 * (c0 - cw)
+                e_est = ge * (1.0f0 + clamp((lp0 - lp_e) / (lp_e + 0.05f0), -0.5f0, 0.5f0)) + 0.25f0 * (c0 - ce)
+
+                # Weight inversely by one-sided gradient
+                v_est = (s_grad * n_est + n_grad * s_est) / (n_grad + s_grad)
+                h_est = (e_grad * w_est + w_grad * e_est) / (w_grad + e_grad)
+
+                vh = VH[r, c]
+                g_val = vh * h_est + (1.0f0 - vh) * v_est
+                G[r, c] = clamp(g_val, 0.0f0, 1.0f0)
+            end
+        end
+    end
+    return G
+end
+
+function _rcd_rb_at_rb_pass!(
+    R::Matrix{Float32},
+    B::Matrix{Float32},
+    mosaic::Matrix{Float32},
+    G::Matrix{Float32},
+    phase_to_ch::Matrix{Int},
+)
+    h, w = size(mosaic)
+    eps = 1.0f-5
+    # Step 3: Populate R at B sites and B at R sites via one-sided diagonal PQ gradients
+    Threads.@threads for c in 1:w
+        cp = ((c - 1) & 1) + 1
+        cm1 = _mirror_bayer(c - 1, w); cp1 = _mirror_bayer(c + 1, w)
+        cm2 = _mirror_bayer(c - 2, w); cp2 = _mirror_bayer(c + 2, w)
+        cm3 = _mirror_bayer(c - 3, w); cp3 = _mirror_bayer(c + 3, w)
+        @inbounds for r in 1:h
+            ch = phase_to_ch[((r - 1) & 1) + 1, cp]
+            if ch == 1 || ch == 4
+                rm1 = _mirror_bayer(r - 1, h); rp1 = _mirror_bayer(r + 1, h)
+                rm2 = _mirror_bayer(r - 2, h); rp2 = _mirror_bayer(r + 2, h)
+                rm3 = _mirror_bayer(r - 3, h); rp3 = _mirror_bayer(r + 3, h)
+
+                g0 = G[r, c]
+                c0 = mosaic[r, c]
+
+                # 4 diagonal neighbors of the opposite color
+                d_nw = mosaic[rm1, cm1] - G[rm1, cm1]
+                d_se = mosaic[rp1, cp1] - G[rp1, cp1]
+                d_ne = mosaic[rm1, cp1] - G[rm1, cp1]
+                d_sw = mosaic[rp1, cm1] - G[rp1, cm1]
+
+                # Diagonal PQ (NW-SE vs NE-SW) directional discrimination
+                p_stat = eps + abs(mosaic[rm1, cm1] - mosaic[rp1, cp1]) +
+                         abs(2.0f0 * g0 - G[rm1, cm1] - G[rp1, cp1]) +
+                         abs(2.0f0 * c0 - mosaic[rm2, cm2] - mosaic[rp2, cp2])
+                q_stat = eps + abs(mosaic[rm1, cp1] - mosaic[rp1, cm1]) +
+                         abs(2.0f0 * g0 - G[rm1, cp1] - G[rp1, cm1]) +
+                         abs(2.0f0 * c0 - mosaic[rm2, cp2] - mosaic[rp2, cm2])
+                pq_dir = (p_stat * p_stat) / (p_stat * p_stat + q_stat * q_stat)
+
+                # One-sided diagonal gradients
+                nw_grad = eps + abs(d_nw - d_se) + abs(c0 - mosaic[rm2, cm2]) + abs(mosaic[rm1, cm1] - mosaic[rm3, cm3])
+                se_grad = eps + abs(d_se - d_nw) + abs(c0 - mosaic[rp2, cp2]) + abs(mosaic[rp1, cp1] - mosaic[rp3, cp3])
+                ne_grad = eps + abs(d_ne - d_sw) + abs(c0 - mosaic[rm2, cp2]) + abs(mosaic[rm1, cp1] - mosaic[rm3, cp3])
+                sw_grad = eps + abs(d_sw - d_ne) + abs(c0 - mosaic[rp2, cm2]) + abs(mosaic[rp1, cm1] - mosaic[rp3, cm3])
+
+                p_est = (se_grad * d_nw + nw_grad * d_se) / (nw_grad + se_grad)
+                q_est = (sw_grad * d_ne + ne_grad * d_sw) / (ne_grad + sw_grad)
+                opp = clamp(g0 + pq_dir * q_est + (1.0f0 - pq_dir) * p_est, 0.0f0, 1.0f0)
+
+                if ch == 1
+                    R[r, c] = c0
+                    B[r, c] = opp
+                else
+                    R[r, c] = opp
+                    B[r, c] = c0
+                end
+            end
+        end
+    end
+    return nothing
+end
+
+function _rcd_rb_at_g_pass!(
+    rgb::Array{Float32, 3},
+    R::Matrix{Float32},
+    B::Matrix{Float32},
+    G::Matrix{Float32},
+    VH::Matrix{Float32},
+    phase_to_ch::Matrix{Int},
+)
+    h, w = size(G)
+    eps = 1.0f-5
+    # Step 4: Interpolate R & B at G sites using one-sided H/V color-difference gradients + VH_Dir
+    Threads.@threads for c in 1:w
+        cp = ((c - 1) & 1) + 1
+        cm1 = _mirror_bayer(c - 1, w); cp1 = _mirror_bayer(c + 1, w)
+        cm3 = _mirror_bayer(c - 3, w); cp3 = _mirror_bayer(c + 3, w)
+        @inbounds for r in 1:h
+            ch = phase_to_ch[((r - 1) & 1) + 1, cp]
+            g0 = G[r, c]
+            if ch == 1 || ch == 4
+                rgb[r, c, 1] = R[r, c]
+                rgb[r, c, 2] = g0
+                rgb[r, c, 3] = B[r, c]
+            else
+                rm1 = _mirror_bayer(r - 1, h); rp1 = _mirror_bayer(r + 1, h)
+                rm3 = _mirror_bayer(r - 3, h); rp3 = _mirror_bayer(r + 3, h)
+                vh = VH[r, c]
+
+                # R color differences on 4 cardinal neighbors (all R already populated at R and B sites)
+                dr_n = R[rm1, c] - G[rm1, c]; dr_s = R[rp1, c] - G[rp1, c]
+                dr_w = R[r, cm1] - G[r, cm1]; dr_e = R[r, cp1] - G[r, cp1]
+                rn_g = eps + abs(dr_n - dr_s) + abs(R[rm1, c] - R[rm3, c])
+                rs_g = eps + abs(dr_s - dr_n) + abs(R[rp1, c] - R[rp3, c])
+                rw_g = eps + abs(dr_w - dr_e) + abs(R[r, cm1] - R[r, cm3])
+                re_g = eps + abs(dr_e - dr_w) + abs(R[r, cp1] - R[r, cp3])
+                dr_v = (rs_g * dr_n + rn_g * dr_s) / (rn_g + rs_g)
+                dr_h = (re_g * dr_w + rw_g * dr_e) / (rw_g + re_g)
+
+                # B color differences on 4 cardinal neighbors
+                db_n = B[rm1, c] - G[rm1, c]; db_s = B[rp1, c] - G[rp1, c]
+                db_w = B[r, cm1] - G[r, cm1]; db_e = B[r, cp1] - G[r, cp1]
+                bn_g = eps + abs(db_n - db_s) + abs(B[rm1, c] - B[rm3, c])
+                bs_g = eps + abs(db_s - db_n) + abs(B[rp1, c] - B[rp3, c])
+                bw_g = eps + abs(db_w - db_e) + abs(B[r, cm1] - B[r, cm3])
+                be_g = eps + abs(db_e - db_w) + abs(B[r, cp1] - B[r, cp3])
+                db_v = (bs_g * db_n + bn_g * db_s) / (bn_g + bs_g)
+                db_h = (be_g * db_w + bw_g * db_e) / (bw_g + be_g)
+
+                rgb[r, c, 1] = clamp(g0 + vh * dr_h + (1.0f0 - vh) * dr_v, 0.0f0, 1.0f0)
+                rgb[r, c, 2] = g0
+                rgb[r, c, 3] = clamp(g0 + vh * db_h + (1.0f0 - vh) * db_v, 0.0f0, 1.0f0)
+            end
+        end
+    end
+    return rgb
+end
+
+function _demosaic_rcd(mosaic::Matrix{Float32}, pat::NTuple{4, UInt8})::Array{Float32, 3}
+    h, w = size(mosaic)
+    phase_to_ch, _, _ = _cfa_phase_maps(pat)
+    LP = Matrix{Float32}(undef, h, w)
+    VH_raw = Matrix{Float32}(undef, h, w)
+    VH = Matrix{Float32}(undef, h, w)
+    G = Matrix{Float32}(undef, h, w)
+    R = Matrix{Float32}(undef, h, w)
+    B = Matrix{Float32}(undef, h, w)
+    rgb = Array{Float32, 3}(undef, h, w, 3)
+
+    _rcd_lowpass_and_vh!(LP, VH_raw, mosaic)
+    _rcd_smooth_vh!(VH, VH_raw)
+    _rcd_green_pass!(G, mosaic, LP, VH, phase_to_ch)
+    _rcd_rb_at_rb_pass!(R, B, mosaic, G, phase_to_ch)
+    _rcd_rb_at_g_pass!(rgb, R, B, G, VH, phase_to_ch)
+    return rgb
+end
 
 function _stage_color_matrix!(
     rgb::Array{Float32, 3},
@@ -741,7 +1165,7 @@ function run_pipeline(
 )::PipelineResult
     params.stage in (:raw_norm, :white_balance, :demosaic, :color_matrix, :final) ||
         throw(ArgumentError("Unsupported pipeline stage: $(params.stage)"))
-    params.demosaic in (:half, :bilinear, :malvar) ||
+    params.demosaic in (:half, :bilinear, :malvar, :hamilton_adams, :rcd) ||
         throw(ArgumentError("Unsupported demosaic algorithm: $(params.demosaic)"))
     params.wb_mode in (:as_shot, :none, :custom) ||
         throw(ArgumentError("Unsupported wb_mode: $(params.wb_mode)"))
@@ -842,6 +1266,10 @@ function run_pipeline(
         _demosaic_half(mosaic, raw.cfa_pattern)
     elseif params.demosaic === :bilinear
         _demosaic_bilinear(mosaic, raw.cfa_pattern)
+    elseif params.demosaic === :hamilton_adams
+        _demosaic_hamilton_adams(mosaic, raw.cfa_pattern)
+    elseif params.demosaic === :rcd
+        _demosaic_rcd(mosaic, raw.cfa_pattern)
     else
         _demosaic_malvar(mosaic, raw.cfa_pattern)
     end
@@ -1065,8 +1493,8 @@ function render_pipeline_roi(
     sx0 = frame.base_rx0 + rel_sx0
     sy0 = frame.base_ry0 + rel_sy0
 
-    # Even-aligned 6px margin strictly inside valid crop box (protects 5x5 Malvar & avoids junk borders)
-    pad = 6
+    # Even-aligned 8px margin strictly inside valid crop box (protects 5x5 Malvar / 7x7 RCD & avoids junk borders)
+    pad = 8
     max_x = frame.base_rx0 + frame.base_rw
     max_y = frame.base_ry0 + frame.base_rh
     px0 = max(frame.base_rx0, (sx0 - pad) & ~1)

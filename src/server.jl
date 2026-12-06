@@ -810,7 +810,7 @@ end
 
 const _VALID_ENGINES = (:julia, :libraw)
 const _VALID_STAGES = (:raw_norm, :white_balance, :demosaic, :color_matrix, :final)
-const _VALID_DEMOSAICS = (:half, :bilinear, :malvar)
+const _VALID_DEMOSAICS = (:half, :bilinear, :malvar, :hamilton_adams, :rcd)
 const _VALID_WB_MODES = (:as_shot, :none, :custom)
 const _VALID_COLOR_SPACES = (:srgb, :display_p3, :camera_raw)
 const _VALID_TONE_CURVES = (:srgb, :linear, :filmic, :profile)

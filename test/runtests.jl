@@ -457,10 +457,10 @@ end
             @test length(res.hist_b) == 256 && sum(res.hist_b) == res.width * res.height
         end
 
-        # All 3 demosaic algorithms on m240 (BGGR) and q3 (RGGB)
+        # All 5 demosaic algorithms on m240 (BGGR) and q3 (RGGB)
         raw_q3 = decode_raw(Q3_PATH)
         calib_q3 = calibs["q3"]
-        for dm in (:half, :bilinear, :malvar)
+        for dm in (:half, :bilinear, :malvar, :hamilton_adams, :rcd)
             r1 = run_pipeline(raw_m240, calib_m240, PipelineParams(stage=:final, demosaic=dm, preview_max_dim=400))
             r2 = run_pipeline(raw_q3, calib_q3, PipelineParams(stage=:final, demosaic=dm, preview_max_dim=400))
             @test r1.demosaic == dm && all(isfinite, r1.image) && any(>(0.01f0), r1.image)
@@ -690,7 +690,7 @@ end
             end
 
             # POST /api/dng/pipeline/render native 1:1 upright ROI on rotated Q3 (Orientation=8)
-            for (eng, dm) in (("julia", "malvar"), ("julia", "bilinear"), ("julia", "half"), ("libraw", "malvar"))
+            for (eng, dm) in (("julia", "malvar"), ("julia", "rcd"), ("julia", "hamilton_adams"), ("julia", "bilinear"), ("julia", "half"), ("libraw", "malvar"))
                 roi_payload = JSON.json(Dict(
                     "file" => "q3/Q1002754.DNG",
                     "engine" => eng,

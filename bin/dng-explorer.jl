@@ -20,7 +20,7 @@ Commands:
           Convert a DNG file to TIFF, PNG, or JPEG using the pure-Julia or LibRaw engine.
           Options:
             -o, --output <path>        Output file path (.tiff, .tif, .png, .jpg, .jpeg)
-            --demosaic <algo>          malvar (default) | bilinear | half
+            --demosaic <algo>          malvar (default) | rcd | hamilton_adams | bilinear | half
             --engine <name>            julia (default) | libraw
             --ev <float>               Exposure compensation in EV (default: 0.0)
             --tone <curve>             srgb (default) | linear | filmic | profile
@@ -389,8 +389,8 @@ function cmd_convert(args::Vector{String})
         return 1
     end
 
-    if !(demosaic in (:malvar, :bilinear, :half))
-        println(stderr, "Error: --demosaic must be one of: malvar, bilinear, half")
+    if !(demosaic in (:malvar, :rcd, :hamilton_adams, :bilinear, :half))
+        println(stderr, "Error: --demosaic must be one of: malvar, rcd, hamilton_adams, bilinear, half")
         return 1
     end
     if !(engine in (:julia, :libraw))

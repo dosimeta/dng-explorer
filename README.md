@@ -25,7 +25,7 @@ Built with zero frontend build tooling (pure Julia + `HTTP.jl` + vanilla ES Modu
   - Multithreaded 5-stage educational pipeline exposing every intermediate step:
     1. **Raw Norm** — linearization table, per-phase black subtraction, normalization, and Stage-1 `DefaultCrop` ROI.
     2. **White Balance** — `AsShotNeutral`, neutral (`none`), or custom R/B gains.
-    3. **Demosaic** — `:half` (2×2 superpixel), `:bilinear` (3×3), or `:malvar` (Malvar-He-Cutler 5×5 gradient-corrected).
+    3. **Demosaic** — `:half` (2×2 superpixel), `:bilinear` (3×3), `:malvar` (Malvar-He-Cutler 5×5), `:hamilton_adams` (directional + 3×3 color-difference median, classic Adobe ACR / DNG SDK style), or `:rcd` (Ratio-Corrected Demosaicing, Capture One / RawTherapee crisp directional style).
     4. **Color Matrix** — calibrated Linear sRGB, Linear Display P3, or raw camera space.
     5. **Final Tone & Orientation** — exposure compensation, `BaselineExposure`, tone curves (`:srgb`, `:linear`, ACES `:filmic`, `:profile` LUT), and EXIF `Orientation` (1–8).
   - Exports full-resolution **8-bit / 16-bit PNG**, **16-bit TIFF**, and **JPEG** from either the pure-Julia pipeline or LibRaw's reference renderer.
@@ -119,7 +119,7 @@ probe = probe_pixel(raw, calib, 1000, 1000)
 # 3. Run the pure-Julia 5-stage pipeline (preview or full-res)
 params = PipelineParams(
     stage = :final,
-    demosaic = :malvar,       # :half | :bilinear | :malvar
+    demosaic = :malvar,       # :half | :bilinear | :malvar | :hamilton_adams | :rcd
     wb_mode = :as_shot,       # :as_shot | :none | :custom
     exposure_ev = 0.0f0,
     color_space = :srgb,      # :srgb | :display_p3 | :camera_raw
