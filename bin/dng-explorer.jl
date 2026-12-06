@@ -119,7 +119,17 @@ function cmd_serve(args::Vector{String})
         i += 1
     end
 
-    serve(; dir=dir, host=host, port=port, async=false)
+    Base.exit_on_sigint(false)
+    try
+        serve(; dir=dir, host=host, port=port, async=false)
+    catch e
+        if e isa InterruptException
+            println("\nServer stopped.")
+            flush(stdout)
+            return 0
+        end
+        rethrow(e)
+    end
     return 0
 end
 

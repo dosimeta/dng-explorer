@@ -1088,6 +1088,118 @@ function _route_request(state::ServerState, req::HTTP.Request)
     end
 end
 
+const _SIGINT_NUM = Cint(2)
+const _SIGINT_COUNT = Threads.Atomic{Int}(0)
+
+function _uv_sigint_cb(::Ptr{Cvoid}, ::Cint)::Cvoid
+    Threads.atomic_add!(_SIGINT_COUNT, 1)
+    return nothing
+end
+
+function _uv_signal_close_cb(handle::Ptr{Cvoid})::Cvoid
+    Libc.free(handle)
+    return nothing
+end
+
+struct _SigintWatcher
+    handle::Ptr{Cvoid}
+    old_sigaction::Union{Vector{UInt8}, Nothing}
+end
+
+function _start_sigint_watcher()::_SigintWatcher
+    Threads.atomic_xchg!(_SIGINT_COUNT, 0)
+    old_sa = nothing
+    @static if Sys.isunix()
+        buf = zeros(UInt8, 256)
+        if ccall(:sigaction, Cint, (Cint, Ptr{Cvoid}, Ptr{Cvoid}), _SIGINT_NUM, C_NULL, buf) == 0
+            old_sa = buf
+        end
+    end
+
+    sz = ccall(:uv_handle_size, Csize_t, (Cint,), Base.UV_SIGNAL)
+    sz == 0 && return _SigintWatcher(C_NULL, old_sa)
+    handle = Libc.malloc(sz)
+    handle == C_NULL && return _SigintWatcher(C_NULL, old_sa)
+
+    cb = @cfunction(_uv_sigint_cb, Cvoid, (Ptr{Cvoid}, Cint))
+    Base.iolock_begin()
+    try
+        rc1 = ccall(:uv_signal_init, Cint, (Ptr{Cvoid}, Ptr{Cvoid}), Base.eventloop(), handle)
+        if rc1 != 0
+            Libc.free(handle)
+            return _SigintWatcher(C_NULL, old_sa)
+        end
+        rc2 = ccall(:uv_signal_start, Cint, (Ptr{Cvoid}, Ptr{Cvoid}, Cint), handle, cb, _SIGINT_NUM)
+        if rc2 != 0
+            close_cb = @cfunction(_uv_signal_close_cb, Cvoid, (Ptr{Cvoid},))
+            ccall(:uv_close, Cvoid, (Ptr{Cvoid}, Ptr{Cvoid}), handle, close_cb)
+            return _SigintWatcher(C_NULL, old_sa)
+        end
+    finally
+        Base.iolock_end()
+    end
+    return _SigintWatcher(handle, old_sa)
+end
+
+function _stop_sigint_watcher(w::_SigintWatcher)::Nothing
+    if w.handle != C_NULL
+        close_cb = @cfunction(_uv_signal_close_cb, Cvoid, (Ptr{Cvoid},))
+        Base.iolock_begin()
+        try
+            ccall(:uv_signal_stop, Cint, (Ptr{Cvoid},), w.handle)
+            ccall(:uv_close, Cvoid, (Ptr{Cvoid}, Ptr{Cvoid}), w.handle, close_cb)
+        finally
+            Base.iolock_end()
+        end
+        yield()
+        @static if Sys.isunix()
+            if w.old_sigaction !== nothing
+                ccall(:sigaction, Cint, (Cint, Ptr{Cvoid}, Ptr{Cvoid}), _SIGINT_NUM, w.old_sigaction, C_NULL)
+            end
+        else
+            try
+                ccall(:jl_install_sigint_handler, Cvoid, ())
+            catch
+            end
+        end
+    end
+    return nothing
+end
+
+function _shutdown_server(srv::HTTP.Server; grace_seconds::Float64=0.5, sig_count_at_start::Int=0)
+    close_task = @async try
+        close(srv)
+    catch
+    end
+    try
+        deadline = time() + grace_seconds
+        while !istaskdone(close_task) && time() < deadline
+            if sig_count_at_start > 0 && _SIGINT_COUNT[] > sig_count_at_start
+                break
+            end
+            sleep(0.02)
+        end
+    catch e
+        if !(e isa InterruptException)
+            rethrow(e)
+        end
+    end
+    if !istaskdone(close_task)
+        try
+            HTTP.forceclose(srv)
+        catch
+        end
+        try
+            force_deadline = time() + 0.5
+            while !istaskdone(close_task) && time() < force_deadline
+                sleep(0.01)
+            end
+        catch
+        end
+    end
+    return nothing
+end
+
 """
     serve(; dir::AbstractString=pwd(), host::AbstractString="127.0.0.1", port::Int=8080, async::Bool=false)
 
@@ -1110,7 +1222,9 @@ function serve(;
         return HTTP.serve!(handler, String(host), port; verbose=false)
     end
 
+    Base.exit_on_sigint(false)
     srv = HTTP.serve!(handler, String(host), port; verbose=false)
+    sig_watcher = _start_sigint_watcher()
     actual_port = try
         Int(srv.bound_port)
     catch
@@ -1120,17 +1234,39 @@ function serve(;
     println("  Root directory: $(state.root_dir)")
     println("  Web assets:     $(state.web_dir)")
     println("  Press Ctrl+C to stop.")
+    flush(stdout)
+
+    interrupted = false
+    sig_count = 0
     try
-        wait(srv)
+        # HTTP.jl v2 runs connection tasks on the :interactive thread pool, which can
+        # absorb Julia's thread-1 InterruptException after keep-alive requests.
+        # Watching SIGINT via libuv guarantees immediate, deterministic shutdown.
+        while isopen(srv) && _SIGINT_COUNT[] == 0
+            sleep(0.05)
+        end
+        if _SIGINT_COUNT[] > 0
+            interrupted = true
+            sig_count = _SIGINT_COUNT[]
+            println("\nShutting down DngExplorer.jl server…")
+            flush(stdout)
+        end
     catch e
-        if !(e isa InterruptException)
+        if e isa InterruptException
+            interrupted = true
+            sig_count = _SIGINT_COUNT[]
+            println("\nShutting down DngExplorer.jl server…")
+            flush(stdout)
+        else
             rethrow(e)
         end
     finally
-        try
-            close(srv)
-        catch
+        _shutdown_server(srv; sig_count_at_start=sig_count)
+        if interrupted
+            println("Server stopped.")
+            flush(stdout)
         end
+        _stop_sigint_watcher(sig_watcher)
     end
     return nothing
 end
