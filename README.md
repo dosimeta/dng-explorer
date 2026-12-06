@@ -29,12 +29,13 @@ Built with zero frontend build tooling (pure Julia + `HTTP.jl` + vanilla ES Modu
     4. **Color Matrix** — calibrated Linear sRGB, Linear Display P3, or raw camera space.
     5. **Final Tone & Orientation** — exposure compensation, `BaselineExposure`, tone curves (`:srgb`, `:linear`, ACES `:filmic`, `:profile` LUT), and EXIF `Orientation` (1–8).
   - Exports full-resolution **8-bit / 16-bit PNG**, **16-bit TIFF**, and **JPEG** from either the pure-Julia pipeline or LibRaw's reference renderer.
-- **5-Tab Local Dark-Studio Web UI (`web/`, `src/server.jl`)**
+- **6-Tab Local Dark-Studio Web UI (`web/`, `src/server.jl`)**
   1. **Overview & Byte Map** — summary cards, proportional color-coded byte layout bar, filterable segment table, and click-to-inspect Hex/ASCII viewer.
   2. **IFD & Tag Explorer** — expandable IFD tree, live tag search/filter, click-through byte offsets to Hex Viewer, and syntax-highlighted XMP XML view.
   3. **Previews & Color Calibration** — embedded JPEG gallery with lightbox & download, 3×3 calibration matrices, WB gain bars + CCT, SVG `ProfileToneCurve` plot, and decoded Opcode cards.
-  4. **Raw Sensor Inspector** — pan/zoom Bayer `<canvas>`, mode & stretch switchers, automatic CFA grid overlay at `≥ 8×` zoom, live 5×5 pixel probe, and interactive linear/log channel histogram.
-  5. **Conversion Pipeline** — interactive 5-stage stepper, demosaic/WB/EV/color-space/tone controls, per-stage Julia timing breakdown, split-screen before/after comparison against LibRaw Reference or Embedded Camera JPEG, output RGB histogram, and full-res Export dialog.
+  4. **Raw Sensor Inspector** — pan/zoom Bayer `<canvas>` with overview minimap, mode & stretch switchers, automatic CFA grid overlay at `≥ 8×` zoom, live 5×5 pixel probe, and interactive linear/log channel histogram.
+  5. **Conversion Pipeline** — interactive 5-stage stepper, 1:1–400% detail zoom/pan + minimap, algorithm-vs-algorithm split-screen & amplified `Diff |A−B|` view, per-stage Julia timings, output RGB histogram, and full-res Export dialog.
+  6. **Noise Analysis** — pre-demosaic Photon Transfer Curve (PTC), Poisson–Gaussian read noise / gain / full-well / dynamic range fit, SNR vs. exposure (EV), spatial noise heatmap, interactive raw patch residual inspector, banding & G1/G2 balance, and isolated hot-pixel scan.
 
 ---
 
@@ -154,6 +155,7 @@ serve(; dir=".", host="127.0.0.1", port=8080)
 │   ├── calibration.jl        # DNG Ch. 6 CCT solver, color matrix interpolation & sRGB/P3 transforms
 │   ├── raw_decoder.jl        # ABI-safe LibRaw_jll wrapper + 2-entry LRU cache
 │   ├── analysis.jl           # Multithreaded channel stats, raw histograms, pixel probe & Bayer views
+│   ├── noise.jl              # Pre-demosaic PTC, read noise/gain/DR fit, spatial heatmap & patch inspector
 │   ├── pipeline.jl           # Multithreaded 5-stage pure-Julia pipeline & image exporter
 │   └── server.jl             # HTTP.jl REST + binary API and static file server
 ├── web/

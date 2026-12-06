@@ -85,6 +85,13 @@
         </svg>
         <span>5. Conversion Pipeline</span>
       </button>
+      <button class="tab-btn" role="tab" aria-selected="false" data-tab="noise">
+        <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+          <path d="M2 12.5L4.5 9L7 11L10 5.5L12.5 8L14 4" stroke-linecap="round" stroke-linejoin="round" />
+          <path d="M2 14h12" opacity="0.45" stroke-linecap="round" />
+        </svg>
+        <span>6. Noise Analysis</span>
+      </button>
     </nav>
 
     <!-- Main Workspace -->
@@ -667,6 +674,168 @@
               <div class="hist-canvas-wrap compact">
                 <canvas id="pipe-hist-canvas"></canvas>
               </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- =============================================================== -->
+      <!-- TAB 6: RAW NOISE ANALYSIS (PTC, SNR, BANDING & PATCH INSPECTOR) -->
+      <!-- =============================================================== -->
+      <section class="tab-panel" data-panel="noise" id="panel-noise">
+        <!-- Row 1: KPI Summary Cards -->
+        <div class="summary-grid" id="noise-summary-cards"></div>
+
+        <!-- Row 2: Photon Transfer Curve (PTC) + SNR vs Exposure -->
+        <div class="split-two-col">
+          <div class="panel-card">
+            <div class="panel-header compact">
+              <div>
+                <h2 class="panel-title">Photon Transfer Curve (PTC)</h2>
+                <p class="panel-subtitle">Log–log raw signal (DN) vs. local Haar noise σ (DN) with Poisson–Gaussian fit</p>
+              </div>
+              <div class="channel-toggles" id="noise-ptc-channels">
+                <button class="ch-toggle active ch-r" data-ch="R" type="button">R</button>
+                <button class="ch-toggle active ch-g1" data-ch="G1" type="button">G1</button>
+                <button class="ch-toggle active ch-g2" data-ch="G2" type="button">G2</button>
+                <button class="ch-toggle active ch-b" data-ch="B" type="button">B</button>
+              </div>
+            </div>
+            <div class="noise-chart-wrap">
+              <canvas id="noise-ptc-canvas"></canvas>
+            </div>
+          </div>
+
+          <div class="panel-card">
+            <div class="panel-header compact">
+              <div>
+                <h2 class="panel-title">Signal-to-Noise Ratio (SNR vs. Exposure)</h2>
+                <p class="panel-subtitle">Per-channel SNR (dB) across exposure zones (EV below clip) · 20 dB / 30 dB guides</p>
+              </div>
+              <span id="noise-analysis-ms" class="mono muted-sm">—</span>
+            </div>
+            <div class="noise-chart-wrap">
+              <canvas id="noise-snr-canvas"></canvas>
+            </div>
+          </div>
+        </div>
+
+        <!-- Row 3: Spatial Noise Heatmap + Interactive Raw Patch Inspector -->
+        <div class="noise-spatial-layout">
+          <div class="panel-card">
+            <div class="panel-header compact">
+              <div>
+                <h2 class="panel-title">Spatial Noise Map</h2>
+                <p class="panel-subtitle">Click anywhere on the sensor map to inspect local raw noise &amp; grain residual</p>
+              </div>
+              <div class="segmented-control" id="noise-map-metric">
+                <button class="seg-btn active" data-metric="sigma" type="button">Noise σ</button>
+                <button class="seg-btn" data-metric="snr" type="button">SNR (dB)</button>
+                <button class="seg-btn" data-metric="signal" type="button">Signal</button>
+              </div>
+            </div>
+
+            <div class="noise-presets-bar" id="noise-presets-bar"></div>
+
+            <div class="noise-map-stage" id="noise-map-stage">
+              <div class="noise-map-inner" id="noise-map-inner">
+                <img id="noise-map-img" alt="Spatial raw noise heatmap" draggable="false" />
+                <div id="noise-map-marker" class="noise-map-marker hidden"></div>
+              </div>
+              <div id="noise-loading-badge" class="viewport-badge hidden">Analyzing raw sensor noise…</div>
+            </div>
+
+            <div class="noise-colorbar">
+              <span class="mono muted-sm">Low</span>
+              <div class="noise-colorbar-grad"></div>
+              <span class="mono muted-sm">High</span>
+            </div>
+          </div>
+
+          <div class="panel-card">
+            <div class="panel-header compact">
+              <div>
+                <h2 class="panel-title">Raw Patch Inspector <span id="noise-patch-coords" class="mono muted-sm">—</span></h2>
+                <p class="panel-subtitle">High-pass amplified CFA noise residual (auto-scaled ±3σ around neutral gray)</p>
+              </div>
+              <div class="segmented-control" id="noise-patch-size">
+                <button class="seg-btn" data-size="32" type="button">32px</button>
+                <button class="seg-btn active" data-size="64" type="button">64px</button>
+                <button class="seg-btn" data-size="128" type="button">128px</button>
+              </div>
+            </div>
+
+            <div class="noise-patch-body">
+              <div class="noise-residual-wrap">
+                <img id="noise-patch-img" class="noise-residual-img" alt="Amplified raw noise residual" />
+                <span id="noise-residual-scale" class="noise-residual-caption mono">Scale: —</span>
+              </div>
+
+              <div class="table-scroll">
+                <table class="data-table mono">
+                  <thead>
+                    <tr>
+                      <th>Ch</th>
+                      <th>Mean DN</th>
+                      <th>Raw Std</th>
+                      <th>Haar σ</th>
+                      <th>SNR (dB)</th>
+                      <th>Min / Max</th>
+                    </tr>
+                  </thead>
+                  <tbody id="noise-patch-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Row 4: Per-Channel Noise Model Table + Top Hot-Pixel Outliers -->
+        <div class="split-two-col">
+          <div class="panel-card">
+            <div class="panel-header compact">
+              <div>
+                <h2 class="panel-title">Per-Channel Poisson–Gaussian Model</h2>
+                <p class="panel-subtitle">Estimated read noise, conversion gain, full-well capacity, and engineering dynamic range</p>
+              </div>
+            </div>
+            <div class="table-scroll">
+              <table class="data-table mono">
+                <thead>
+                  <tr>
+                    <th>Ch</th>
+                    <th>Read σ (DN)</th>
+                    <th>Gain (DN/e⁻)</th>
+                    <th>FWC (e⁻)</th>
+                    <th>DR (EV)</th>
+                    <th>SNR Shad / Mid / Hi</th>
+                    <th>PTC R²</th>
+                  </tr>
+                </thead>
+                <tbody id="noise-model-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="panel-card">
+            <div class="panel-header compact">
+              <div>
+                <h2 class="panel-title">Isolated Hot / Outlier Pixels <span id="noise-hot-summary" class="mono muted-sm">—</span></h2>
+                <p class="panel-subtitle">Click any row to inspect that pixel's local patch &amp; noise residual</p>
+              </div>
+            </div>
+            <div class="table-scroll">
+              <table class="data-table mono">
+                <thead>
+                  <tr>
+                    <th>Coords (x, y)</th>
+                    <th>Channel</th>
+                    <th>Raw DN</th>
+                    <th>Excess above Neighbors</th>
+                  </tr>
+                </thead>
+                <tbody id="noise-hot-tbody"></tbody>
+              </table>
             </div>
           </div>
         </div>

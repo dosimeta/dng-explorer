@@ -430,6 +430,19 @@ end
             end
             @test parity_ok
         end
+
+        # Noise analysis: PTC, read noise, DR, banding, outliers, heatmap, and patch inspector
+        noise_q3 = analyze_noise(raw_q3_view, calib_q3_view)
+        @test length(noise_q3["channels"]) == 4
+        @test noise_q3["channels"][2]["read_noise_dn"] > 0.0
+        @test noise_q3["channels"][2]["dynamic_range_ev"] > 5.0
+        @test !isempty(noise_q3["channels"][2]["ptc_points"])
+        @test haskey(noise_q3, "banding") && haskey(noise_q3, "green_balance") && haskey(noise_q3, "outliers")
+        nmap = render_noise_map(raw_q3_view, calib_q3_view; metric=:sigma, out_w=256)
+        @test nmap isa Array{UInt8, 3} && size(nmap, 2) == 256 && size(nmap, 3) == 3
+        npatch = analyze_noise_patch(raw_q3_view, calib_q3_view, 4000, 3000; size_px=64)
+        @test npatch["width"] == 64 && npatch["height"] == 64 && length(npatch["channels"]) == 4
+        @test startswith(npatch["residual_data_url"], "data:image/png;base64,")
     end
 
     # =========================================================================
@@ -657,6 +670,24 @@ end
             @test j_probe["cfa_label"] == "B"
             @test length(j_probe["neighborhood_5x5"]) == 5
             @test length(j_probe["neighborhood_5x5"][1]) == 5
+
+            # GET /api/dng/raw/noise, /api/dng/raw/noise-map, /api/dng/raw/noise-patch
+            r_noise = HTTP.get("$base/api/dng/raw/noise?file=mev1/L1000291.DNG"; status_exception=false)
+            @test r_noise.status == 200
+            j_noise = JSON.parse(String(r_noise.body))
+            @test length(j_noise["channels"]) == 4
+            @test j_noise["channels"][2]["dynamic_range_ev"] > 8.0
+
+            r_nmap = HTTP.get("$base/api/dng/raw/noise-map?file=mev1/L1000291.DNG&metric=snr&out_w=256"; status_exception=false)
+            @test r_nmap.status == 200
+            @test occursin("image/png", HTTP.header(r_nmap, "Content-Type"))
+            verify_png_bytes(r_nmap.body)
+
+            r_npatch = HTTP.get("$base/api/dng/raw/noise-patch?file=mev1/L1000291.DNG&x=4000&y=3000&size=64"; status_exception=false)
+            @test r_npatch.status == 200
+            j_npatch = JSON.parse(String(r_npatch.body))
+            @test j_npatch["width"] == 64 && length(j_npatch["channels"]) == 4
+            @test startswith(j_npatch["residual_data_url"], "data:image/png;base64,")
 
             # POST /api/dng/pipeline/render (both julia and libraw engines)
             for eng in ("julia", "libraw")

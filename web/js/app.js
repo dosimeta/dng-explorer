@@ -7,6 +7,7 @@ import { initIfdExplorer, renderIfdExplorer } from "./ifdtree.js";
 import { initCalibrationTab, renderCalibrationTab } from "./calibration.js";
 import { initRawViewer, loadRawTab } from "./rawviewer.js";
 import { initPipelineTab, loadPipelineTab } from "./pipeline.js";
+import { initNoiseTab, loadNoiseTab } from "./noise.js";
 
 const state = {
   files: [],
@@ -151,6 +152,8 @@ async function ensureTabLoaded(tabName, fileId, options = {}) {
       ]);
       if (state.currentFile !== fileId) return;
       await loadPipelineTab(fileId, calib, previewsData.previews || []);
+    } else if (tabName === "noise") {
+      await loadNoiseTab(fileId, getFileCache(fileId));
     }
   } catch (err) {
     console.error(err);
@@ -307,6 +310,7 @@ function init() {
   initCalibrationTab();
   initRawViewer();
   initPipelineTab({ getCurrentFile: () => state.currentFile });
+  initNoiseTab();
 
   refreshFileList();
 }

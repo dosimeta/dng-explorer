@@ -808,6 +808,58 @@ function _handle_raw_probe(state::ServerState, q::AbstractDict)
     ))
 end
 
+const _VALID_NOISE_METRICS = (:sigma, :snr, :signal)
+
+function _handle_raw_noise(state::ServerState, q::AbstractDict)
+    file_param = get(q, "file", "")
+    path = _resolve_dng_path(state, file_param)
+    doc = _get_doc(state, path)
+    calib = _get_calib(state, path, doc)
+    raw = decode_raw(path)
+    result = analyze_noise(raw, calib)
+    return _json_response(result)
+end
+
+function _handle_raw_noise_map(state::ServerState, q::AbstractDict)
+    file_param = get(q, "file", "")
+    path = _resolve_dng_path(state, file_param)
+    metric = Symbol(lowercase(strip(string(get(q, "metric", "sigma")))))
+    metric in _VALID_NOISE_METRICS || throw(ServerError(400, "Invalid noise map metric: $metric"))
+    out_w = clamp(_parse_int_param(q, "out_w", 640), 64, 1400)
+
+    doc = _get_doc(state, path)
+    calib = _get_calib(state, path, doc)
+    raw = decode_raw(path)
+    img = render_noise_map(raw, calib; metric=metric, out_w=out_w)
+    png_bytes = encode_png_bytes(img)
+    return HTTP.Response(
+        200,
+        [
+            "Content-Type" => "image/png",
+            "X-Image-Width" => string(size(img, 2)),
+            "X-Image-Height" => string(size(img, 1)),
+            "X-Sensor-Width" => string(raw.width),
+            "X-Sensor-Height" => string(raw.height),
+            "Cache-Control" => "no-store",
+        ],
+        png_bytes,
+    )
+end
+
+function _handle_raw_noise_patch(state::ServerState, q::AbstractDict)
+    file_param = get(q, "file", "")
+    path = _resolve_dng_path(state, file_param)
+    x = _parse_int_param(q, "x", 0)
+    y = _parse_int_param(q, "y", 0)
+    sz = clamp(_parse_int_param(q, "size", 64), 16, 256)
+
+    doc = _get_doc(state, path)
+    calib = _get_calib(state, path, doc)
+    raw = decode_raw(path)
+    result = analyze_noise_patch(raw, calib, x, y; size_px=sz)
+    return _json_response(result)
+end
+
 const _VALID_ENGINES = (:julia, :libraw)
 const _VALID_STAGES = (:raw_norm, :white_balance, :demosaic, :color_matrix, :final)
 const _VALID_DEMOSAICS = (:half, :bilinear, :malvar, :hamilton_adams, :rcd)
@@ -1061,6 +1113,12 @@ function _route_request(state::ServerState, req::HTTP.Request)
             return _handle_raw_view(state, q)
         elseif method == "GET" && path == "/api/dng/raw/probe"
             return _handle_raw_probe(state, q)
+        elseif method == "GET" && path == "/api/dng/raw/noise"
+            return _handle_raw_noise(state, q)
+        elseif method == "GET" && path == "/api/dng/raw/noise-map"
+            return _handle_raw_noise_map(state, q)
+        elseif method == "GET" && path == "/api/dng/raw/noise-patch"
+            return _handle_raw_noise_patch(state, q)
         elseif method == "POST" && path == "/api/dng/pipeline/render"
             return _handle_pipeline_render(state, req)
         elseif method == "POST" && path == "/api/dng/export"

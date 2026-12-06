@@ -25,10 +25,11 @@ include("parser.jl")
 include("previews.jl")
 include("calibration.jl")
 
-# LibRaw_jll raw decoder, sensor analysis, and pure-Julia conversion pipeline
+# LibRaw_jll raw decoder, sensor analysis, noise analysis, and pure-Julia conversion pipeline
 include("raw_decoder.jl")
 include("analysis.jl")
 include("pipeline.jl")
+include("noise.jl")
 
 # Local HTTP JSON + Binary API & Web UI server
 include("server.jl")
@@ -44,6 +45,7 @@ export parse_dng, read_hex_slice, find_ifd, get_tag,
        extract_previews, extract_calibration,
        decode_raw, clear_raw_cache!, render_libraw_reference,
        analyze_raw, probe_pixel, render_raw_view,
+       analyze_noise, analyze_noise_patch, render_noise_map,
        run_pipeline, convert_dng, export_image, encode_png_bytes,
        serve
 
