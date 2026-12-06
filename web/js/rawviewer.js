@@ -55,11 +55,13 @@ function cfaLabelAt(sx, sy) {
 }
 
 function getCanvasSize() {
-  const wrap = document.getElementById("raw-viewport-wrap");
-  const rect = wrap.getBoundingClientRect();
+  const canvas = document.getElementById("raw-canvas");
+  const rect = canvas
+    ? canvas.getBoundingClientRect()
+    : document.getElementById("raw-viewport-wrap").getBoundingClientRect();
   return {
     w: Math.max(300, Math.floor(rect.width || 800)),
-    h: Math.max(300, Math.floor(rect.height || 520)),
+    h: Math.max(300, Math.floor(rect.height || 518)),
   };
 }
 

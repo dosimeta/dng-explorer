@@ -350,6 +350,173 @@ function _estimate_auto_stretch(
     return (lo, 1.0f0 / max(hi - lo, 1.0f-4))
 end
 
+function _render_bayer_zoomed!(
+    out::Array{UInt8, 3},
+    raw_mat::Matrix{UInt16},
+    pat::NTuple{4, UInt8},
+    bl22::NTuple{4, Float32},
+    inv_span22::NTuple{4, Float32},
+    vx::Int, vy::Int,
+    scale_x::Float64, scale_y::Float64,
+    stretch::Symbol, auto_lo::Float32, auto_inv_span::Float32,
+)
+    sensor_h, sensor_w = size(raw_mat)
+    out_h, out_w_actual, _ = size(out)
+    Threads.@threads for ox in 1:out_w_actual
+        sx = clamp(vx + floor(Int, (ox - 1) * scale_x), 0, sensor_w - 1)
+        cp0 = sx & 1
+        c1 = sx + 1
+        @inbounds for oy in 1:out_h
+            sy = clamp(vy + floor(Int, (oy - 1) * scale_y), 0, sensor_h - 1)
+            pidx = ((sy & 1) << 1) + cp0 + 1
+            t = (Float32(raw_mat[sy + 1, c1]) - bl22[pidx]) * inv_span22[pidx]
+            u = _apply_view_stretch(t, stretch, auto_lo, auto_inv_span)
+            color = pat[pidx]
+            if color == 0x00
+                out[oy, ox, 1] = u; out[oy, ox, 2] = 0x00; out[oy, ox, 3] = 0x00
+            elseif color == 0x01
+                out[oy, ox, 1] = 0x00; out[oy, ox, 2] = u; out[oy, ox, 3] = 0x00
+            else
+                out[oy, ox, 1] = 0x00; out[oy, ox, 2] = 0x00; out[oy, ox, 3] = u
+            end
+        end
+    end
+    return out
+end
+
+function _render_bayer_overview!(
+    out::Array{UInt8, 3},
+    raw_mat::Matrix{UInt16},
+    pat::NTuple{4, UInt8},
+    bl22::NTuple{4, Float32},
+    inv_span22::NTuple{4, Float32},
+    vx::Int, vy::Int,
+    scale_x::Float64, scale_y::Float64,
+    stretch::Symbol, auto_lo::Float32, auto_inv_span::Float32,
+)
+    sensor_h, sensor_w = size(raw_mat)
+    out_h, out_w_actual, _ = size(out)
+    _, ch_to_phase, _ = _cfa_phase_maps(pat)
+    r_rp, r_cp   = ch_to_phase[1]
+    g1_rp, g1_cp = ch_to_phase[2]
+    g2_rp, g2_cp = ch_to_phase[3]
+    b_rp, b_cp   = ch_to_phase[4]
+    r_pidx  = ((r_rp - 1) << 1) + (r_cp - 1) + 1
+    g1_pidx = ((g1_rp - 1) << 1) + (g1_cp - 1) + 1
+    g2_pidx = ((g2_rp - 1) << 1) + (g2_cp - 1) + 1
+    b_pidx  = ((b_rp - 1) << 1) + (b_cp - 1) + 1
+    max_sx0 = max(0, (sensor_w - 2) & ~1)
+    max_sy0 = max(0, (sensor_h - 2) & ~1)
+
+    Threads.@threads for ox in 1:out_w_actual
+        sx0 = clamp((vx + floor(Int, (ox - 0.5) * scale_x)) & ~1, 0, max_sx0)
+        @inbounds for oy in 1:out_h
+            sy0 = clamp((vy + floor(Int, (oy - 0.5) * scale_y)) & ~1, 0, max_sy0)
+            tr  = (Float32(raw_mat[sy0 + r_rp,  sx0 + r_cp])  - bl22[r_pidx])  * inv_span22[r_pidx]
+            tg1 = (Float32(raw_mat[sy0 + g1_rp, sx0 + g1_cp]) - bl22[g1_pidx]) * inv_span22[g1_pidx]
+            tg2 = (Float32(raw_mat[sy0 + g2_rp, sx0 + g2_cp]) - bl22[g2_pidx]) * inv_span22[g2_pidx]
+            tb  = (Float32(raw_mat[sy0 + b_rp,  sx0 + b_cp])  - bl22[b_pidx])  * inv_span22[b_pidx]
+            out[oy, ox, 1] = _apply_view_stretch(tr, stretch, auto_lo, auto_inv_span)
+            out[oy, ox, 2] = _apply_view_stretch(0.5f0 * (tg1 + tg2), stretch, auto_lo, auto_inv_span)
+            out[oy, ox, 3] = _apply_view_stretch(tb, stretch, auto_lo, auto_inv_span)
+        end
+    end
+    return out
+end
+
+function _render_gray_zoomed!(
+    out::Array{UInt8, 3},
+    raw_mat::Matrix{UInt16},
+    bl22::NTuple{4, Float32},
+    inv_span22::NTuple{4, Float32},
+    vx::Int, vy::Int,
+    scale_x::Float64, scale_y::Float64,
+    stretch::Symbol, auto_lo::Float32, auto_inv_span::Float32,
+)
+    sensor_h, sensor_w = size(raw_mat)
+    out_h, out_w_actual, _ = size(out)
+    Threads.@threads for ox in 1:out_w_actual
+        sx = clamp(vx + floor(Int, (ox - 1) * scale_x), 0, sensor_w - 1)
+        cp0 = sx & 1
+        c1 = sx + 1
+        @inbounds for oy in 1:out_h
+            sy = clamp(vy + floor(Int, (oy - 1) * scale_y), 0, sensor_h - 1)
+            pidx = ((sy & 1) << 1) + cp0 + 1
+            t = (Float32(raw_mat[sy + 1, c1]) - bl22[pidx]) * inv_span22[pidx]
+            u = _apply_view_stretch(t, stretch, auto_lo, auto_inv_span)
+            out[oy, ox, 1] = u; out[oy, ox, 2] = u; out[oy, ox, 3] = u
+        end
+    end
+    return out
+end
+
+function _render_gray_overview!(
+    out::Array{UInt8, 3},
+    raw_mat::Matrix{UInt16},
+    bl22::NTuple{4, Float32},
+    inv_span22::NTuple{4, Float32},
+    vx::Int, vy::Int,
+    scale_x::Float64, scale_y::Float64,
+    stretch::Symbol, auto_lo::Float32, auto_inv_span::Float32,
+)
+    sensor_h, sensor_w = size(raw_mat)
+    out_h, out_w_actual, _ = size(out)
+    max_sx0 = max(0, (sensor_w - 2) & ~1)
+    max_sy0 = max(0, (sensor_h - 2) & ~1)
+    Threads.@threads for ox in 1:out_w_actual
+        sx0 = clamp((vx + floor(Int, (ox - 0.5) * scale_x)) & ~1, 0, max_sx0)
+        @inbounds for oy in 1:out_h
+            sy0 = clamp((vy + floor(Int, (oy - 0.5) * scale_y)) & ~1, 0, max_sy0)
+            t00 = (Float32(raw_mat[sy0 + 1, sx0 + 1]) - bl22[1]) * inv_span22[1]
+            t01 = (Float32(raw_mat[sy0 + 1, sx0 + 2]) - bl22[2]) * inv_span22[2]
+            t10 = (Float32(raw_mat[sy0 + 2, sx0 + 1]) - bl22[3]) * inv_span22[3]
+            t11 = (Float32(raw_mat[sy0 + 2, sx0 + 2]) - bl22[4]) * inv_span22[4]
+            u = _apply_view_stretch(0.25f0 * (t00 + t01 + t10 + t11), stretch, auto_lo, auto_inv_span)
+            out[oy, ox, 1] = u; out[oy, ox, 2] = u; out[oy, ox, 3] = u
+        end
+    end
+    return out
+end
+
+function _render_channel_view!(
+    out::Array{UInt8, 3},
+    raw_mat::Matrix{UInt16},
+    pat::NTuple{4, UInt8},
+    bl22::NTuple{4, Float32},
+    inv_span22::NTuple{4, Float32},
+    mode::Symbol,
+    vx::Int, vy::Int,
+    scale_x::Float64, scale_y::Float64,
+    stretch::Symbol, auto_lo::Float32, auto_inv_span::Float32,
+)
+    sensor_h, sensor_w = size(raw_mat)
+    out_h, out_w_actual, _ = size(out)
+    _, ch_to_phase, _ = _cfa_phase_maps(pat)
+    ch_idx = mode === :channel_r ? 1 : (mode === :channel_g1 ? 2 : (mode === :channel_g2 ? 3 : 4))
+    rp, cp = ch_to_phase[ch_idx]
+    r_off = rp - 1
+    c_off = cp - 1
+    ch_pidx = (r_off << 1) + c_off + 1
+    bl_ch = bl22[ch_pidx]
+    inv_span_ch = inv_span22[ch_pidx]
+    max_sx = sensor_w - 1 - ((sensor_w - 1 - c_off) & 1)
+    max_sy = sensor_h - 1 - ((sensor_h - 1 - r_off) & 1)
+
+    Threads.@threads for ox in 1:out_w_actual
+        sx_raw = vx + floor(Int, (ox - 1) * scale_x)
+        sx = clamp(((sx_raw - c_off) & ~1) + c_off, c_off, max_sx)
+        c1 = sx + 1
+        @inbounds for oy in 1:out_h
+            sy_raw = vy + floor(Int, (oy - 1) * scale_y)
+            sy = clamp(((sy_raw - r_off) & ~1) + r_off, r_off, max_sy)
+            t = (Float32(raw_mat[sy + 1, c1]) - bl_ch) * inv_span_ch
+            u = _apply_view_stretch(t, stretch, auto_lo, auto_inv_span)
+            out[oy, ox, 1] = u; out[oy, ox, 2] = u; out[oy, ox, 3] = u
+        end
+    end
+    return out
+end
+
 """
     render_raw_view(raw::RawSensorData, calib::ColorCalibration;
                     mode::Symbol=:bayer_color, x::Int=0, y::Int=0, w::Int=0, h::Int=0,
@@ -406,118 +573,24 @@ function render_raw_view(
         (0.0f0, 1.0f0)
 
     out = Array{UInt8, 3}(undef, out_h, out_w_actual, 3)
-    raw_mat = raw.raw
-    pat = raw.cfa_pattern # (TL, TR, BL, BR) with 0=R, 1=G, 2=B
-
     scale_x = Float64(vw) / Float64(out_w_actual)
     scale_y = Float64(vh) / Float64(out_h)
     zoomed_in = (vw <= out_w_actual)
 
     if mode === :bayer_color
         if zoomed_in
-            # Exact nearest-neighbor pixel replication: razor-sharp individual R/G/B photosites
-            Threads.@threads for ox in 1:out_w_actual
-                sx = clamp(vx + floor(Int, (ox - 1) * scale_x), 0, sensor_w - 1)
-                cp0 = sx & 1
-                c1 = sx + 1
-                @inbounds for oy in 1:out_h
-                    sy = clamp(vy + floor(Int, (oy - 1) * scale_y), 0, sensor_h - 1)
-                    pidx = ((sy & 1) << 1) + cp0 + 1
-                    t = (Float32(raw_mat[sy + 1, c1]) - bl22[pidx]) * inv_span22[pidx]
-                    u = _apply_view_stretch(t, stretch, auto_lo, auto_inv_span)
-                    color = pat[pidx]
-                    if color == 0x00
-                        out[oy, ox, 1] = u; out[oy, ox, 2] = 0x00; out[oy, ox, 3] = 0x00
-                    elseif color == 0x01
-                        out[oy, ox, 1] = 0x00; out[oy, ox, 2] = u; out[oy, ox, 3] = 0x00
-                    else
-                        out[oy, ox, 1] = 0x00; out[oy, ox, 2] = 0x00; out[oy, ox, 3] = u
-                    end
-                end
-            end
+            _render_bayer_zoomed!(out, raw.raw, raw.cfa_pattern, bl22, inv_span22, vx, vy, scale_x, scale_y, stretch, auto_lo, auto_inv_span)
         else
-            # Zoomed out overview: sample aligned 2x2 Bayer superpixel to avoid CFA moire/aliasing
-            _, ch_to_phase, _ = _cfa_phase_maps(pat)
-            r_rp, r_cp   = ch_to_phase[1]
-            g1_rp, g1_cp = ch_to_phase[2]
-            g2_rp, g2_cp = ch_to_phase[3]
-            b_rp, b_cp   = ch_to_phase[4]
-            r_pidx  = ((r_rp - 1) << 1) + (r_cp - 1) + 1
-            g1_pidx = ((g1_rp - 1) << 1) + (g1_cp - 1) + 1
-            g2_pidx = ((g2_rp - 1) << 1) + (g2_cp - 1) + 1
-            b_pidx  = ((b_rp - 1) << 1) + (b_cp - 1) + 1
-            max_sx0 = max(0, (sensor_w - 2) & ~1)
-            max_sy0 = max(0, (sensor_h - 2) & ~1)
-
-            Threads.@threads for ox in 1:out_w_actual
-                sx0 = clamp((vx + floor(Int, (ox - 0.5) * scale_x)) & ~1, 0, max_sx0)
-                @inbounds for oy in 1:out_h
-                    sy0 = clamp((vy + floor(Int, (oy - 0.5) * scale_y)) & ~1, 0, max_sy0)
-                    tr  = (Float32(raw_mat[sy0 + r_rp,  sx0 + r_cp])  - bl22[r_pidx])  * inv_span22[r_pidx]
-                    tg1 = (Float32(raw_mat[sy0 + g1_rp, sx0 + g1_cp]) - bl22[g1_pidx]) * inv_span22[g1_pidx]
-                    tg2 = (Float32(raw_mat[sy0 + g2_rp, sx0 + g2_cp]) - bl22[g2_pidx]) * inv_span22[g2_pidx]
-                    tb  = (Float32(raw_mat[sy0 + b_rp,  sx0 + b_cp])  - bl22[b_pidx])  * inv_span22[b_pidx]
-                    out[oy, ox, 1] = _apply_view_stretch(tr, stretch, auto_lo, auto_inv_span)
-                    out[oy, ox, 2] = _apply_view_stretch(0.5f0 * (tg1 + tg2), stretch, auto_lo, auto_inv_span)
-                    out[oy, ox, 3] = _apply_view_stretch(tb, stretch, auto_lo, auto_inv_span)
-                end
-            end
+            _render_bayer_overview!(out, raw.raw, raw.cfa_pattern, bl22, inv_span22, vx, vy, scale_x, scale_y, stretch, auto_lo, auto_inv_span)
         end
     elseif mode === :raw_gray
         if zoomed_in
-            Threads.@threads for ox in 1:out_w_actual
-                sx = clamp(vx + floor(Int, (ox - 1) * scale_x), 0, sensor_w - 1)
-                cp0 = sx & 1
-                c1 = sx + 1
-                @inbounds for oy in 1:out_h
-                    sy = clamp(vy + floor(Int, (oy - 1) * scale_y), 0, sensor_h - 1)
-                    pidx = ((sy & 1) << 1) + cp0 + 1
-                    t = (Float32(raw_mat[sy + 1, c1]) - bl22[pidx]) * inv_span22[pidx]
-                    u = _apply_view_stretch(t, stretch, auto_lo, auto_inv_span)
-                    out[oy, ox, 1] = u; out[oy, ox, 2] = u; out[oy, ox, 3] = u
-                end
-            end
+            _render_gray_zoomed!(out, raw.raw, bl22, inv_span22, vx, vy, scale_x, scale_y, stretch, auto_lo, auto_inv_span)
         else
-            max_sx0 = max(0, (sensor_w - 2) & ~1)
-            max_sy0 = max(0, (sensor_h - 2) & ~1)
-            Threads.@threads for ox in 1:out_w_actual
-                sx0 = clamp((vx + floor(Int, (ox - 0.5) * scale_x)) & ~1, 0, max_sx0)
-                @inbounds for oy in 1:out_h
-                    sy0 = clamp((vy + floor(Int, (oy - 0.5) * scale_y)) & ~1, 0, max_sy0)
-                    t00 = (Float32(raw_mat[sy0 + 1, sx0 + 1]) - bl22[1]) * inv_span22[1]
-                    t01 = (Float32(raw_mat[sy0 + 1, sx0 + 2]) - bl22[2]) * inv_span22[2]
-                    t10 = (Float32(raw_mat[sy0 + 2, sx0 + 1]) - bl22[3]) * inv_span22[3]
-                    t11 = (Float32(raw_mat[sy0 + 2, sx0 + 2]) - bl22[4]) * inv_span22[4]
-                    u = _apply_view_stretch(0.25f0 * (t00 + t01 + t10 + t11), stretch, auto_lo, auto_inv_span)
-                    out[oy, ox, 1] = u; out[oy, ox, 2] = u; out[oy, ox, 3] = u
-                end
-            end
+            _render_gray_overview!(out, raw.raw, bl22, inv_span22, vx, vy, scale_x, scale_y, stretch, auto_lo, auto_inv_span)
         end
     else
-        # Isolated sub-channel: :channel_r, :channel_g1, :channel_g2, :channel_b
-        _, ch_to_phase, _ = _cfa_phase_maps(pat)
-        ch_idx = mode === :channel_r ? 1 : (mode === :channel_g1 ? 2 : (mode === :channel_g2 ? 3 : 4))
-        rp, cp = ch_to_phase[ch_idx]
-        r_off = rp - 1
-        c_off = cp - 1
-        pidx = (r_off << 1) + c_off + 1
-        bl_ch = bl22[pidx]
-        inv_span_ch = inv_span22[pidx]
-        max_sx = sensor_w - 1 - ((sensor_w - 1 - c_off) & 1)
-        max_sy = sensor_h - 1 - ((sensor_h - 1 - r_off) & 1)
-
-        Threads.@threads for ox in 1:out_w_actual
-            sx_raw = vx + floor(Int, (ox - 1) * scale_x)
-            sx = clamp(((sx_raw - c_off) & ~1) + c_off, c_off, max_sx)
-            c1 = sx + 1
-            @inbounds for oy in 1:out_h
-                sy_raw = vy + floor(Int, (oy - 1) * scale_y)
-                sy = clamp(((sy_raw - r_off) & ~1) + r_off, r_off, max_sy)
-                t = (Float32(raw_mat[sy + 1, c1]) - bl_ch) * inv_span_ch
-                u = _apply_view_stretch(t, stretch, auto_lo, auto_inv_span)
-                out[oy, ox, 1] = u; out[oy, ox, 2] = u; out[oy, ox, 3] = u
-            end
-        end
+        _render_channel_view!(out, raw.raw, raw.cfa_pattern, bl22, inv_span22, mode, vx, vy, scale_x, scale_y, stretch, auto_lo, auto_inv_span)
     end
 
     return out

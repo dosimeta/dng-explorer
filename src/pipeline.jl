@@ -633,79 +633,93 @@ function _apply_orientation(img::Array{Float32, 3}, orientation::Int)::Array{Flo
     h, w, _ = size(img)
     if orientation == 2 # Flip horizontal
         out = Array{Float32, 3}(undef, h, w, 3)
-        Threads.@threads for c in 1:w
-            sc = w - c + 1
-            @inbounds for r in 1:h
-                out[r, c, 1] = img[r, sc, 1]
-                out[r, c, 2] = img[r, sc, 2]
-                out[r, c, 3] = img[r, sc, 3]
+        let out = out
+            Threads.@threads for c in 1:w
+                sc = w - c + 1
+                @inbounds for r in 1:h
+                    out[r, c, 1] = img[r, sc, 1]
+                    out[r, c, 2] = img[r, sc, 2]
+                    out[r, c, 3] = img[r, sc, 3]
+                end
             end
         end
         return out
     elseif orientation == 3 # Rotate 180
         out = Array{Float32, 3}(undef, h, w, 3)
-        Threads.@threads for c in 1:w
-            sc = w - c + 1
-            @inbounds for r in 1:h
-                sr = h - r + 1
-                out[r, c, 1] = img[sr, sc, 1]
-                out[r, c, 2] = img[sr, sc, 2]
-                out[r, c, 3] = img[sr, sc, 3]
+        let out = out
+            Threads.@threads for c in 1:w
+                sc = w - c + 1
+                @inbounds for r in 1:h
+                    sr = h - r + 1
+                    out[r, c, 1] = img[sr, sc, 1]
+                    out[r, c, 2] = img[sr, sc, 2]
+                    out[r, c, 3] = img[sr, sc, 3]
+                end
             end
         end
         return out
     elseif orientation == 4 # Flip vertical
         out = Array{Float32, 3}(undef, h, w, 3)
-        Threads.@threads for c in 1:w
-            @inbounds for r in 1:h
-                sr = h - r + 1
-                out[r, c, 1] = img[sr, c, 1]
-                out[r, c, 2] = img[sr, c, 2]
-                out[r, c, 3] = img[sr, c, 3]
+        let out = out
+            Threads.@threads for c in 1:w
+                @inbounds for r in 1:h
+                    sr = h - r + 1
+                    out[r, c, 1] = img[sr, c, 1]
+                    out[r, c, 2] = img[sr, c, 2]
+                    out[r, c, 3] = img[sr, c, 3]
+                end
             end
         end
         return out
     elseif orientation == 5 # Transpose
         out = Array{Float32, 3}(undef, w, h, 3)
-        Threads.@threads for r in 1:h
-            @inbounds for c in 1:w
-                out[c, r, 1] = img[r, c, 1]
-                out[c, r, 2] = img[r, c, 2]
-                out[c, r, 3] = img[r, c, 3]
+        let out = out
+            Threads.@threads for r in 1:h
+                @inbounds for c in 1:w
+                    out[c, r, 1] = img[r, c, 1]
+                    out[c, r, 2] = img[r, c, 2]
+                    out[c, r, 3] = img[r, c, 3]
+                end
             end
         end
         return out
     elseif orientation == 6 # Rotate 90 CW
         out = Array{Float32, 3}(undef, w, h, 3)
-        Threads.@threads for r in 1:h
-            dc = h - r + 1
-            @inbounds for c in 1:w
-                out[c, dc, 1] = img[r, c, 1]
-                out[c, dc, 2] = img[r, c, 2]
-                out[c, dc, 3] = img[r, c, 3]
+        let out = out
+            Threads.@threads for r in 1:h
+                dc = h - r + 1
+                @inbounds for c in 1:w
+                    out[c, dc, 1] = img[r, c, 1]
+                    out[c, dc, 2] = img[r, c, 2]
+                    out[c, dc, 3] = img[r, c, 3]
+                end
             end
         end
         return out
     elseif orientation == 7 # Transverse
         out = Array{Float32, 3}(undef, w, h, 3)
-        Threads.@threads for r in 1:h
-            dc = h - r + 1
-            @inbounds for c in 1:w
-                dr = w - c + 1
-                out[dr, dc, 1] = img[r, c, 1]
-                out[dr, dc, 2] = img[r, c, 2]
-                out[dr, dc, 3] = img[r, c, 3]
+        let out = out
+            Threads.@threads for r in 1:h
+                dc = h - r + 1
+                @inbounds for c in 1:w
+                    dr = w - c + 1
+                    out[dr, dc, 1] = img[r, c, 1]
+                    out[dr, dc, 2] = img[r, c, 2]
+                    out[dr, dc, 3] = img[r, c, 3]
+                end
             end
         end
         return out
     elseif orientation == 8 # Rotate 270 CW (90 CCW)
         out = Array{Float32, 3}(undef, w, h, 3)
-        Threads.@threads for r in 1:h
-            @inbounds for c in 1:w
-                dr = w - c + 1
-                out[dr, r, 1] = img[r, c, 1]
-                out[dr, r, 2] = img[r, c, 2]
-                out[dr, r, 3] = img[r, c, 3]
+        let out = out
+            Threads.@threads for r in 1:h
+                @inbounds for c in 1:w
+                    dr = w - c + 1
+                    out[dr, r, 1] = img[r, c, 1]
+                    out[dr, r, 2] = img[r, c, 2]
+                    out[dr, r, 3] = img[r, c, 3]
+                end
             end
         end
         return out
@@ -902,6 +916,19 @@ function _downsample_rgb_f32(img::Array{Float32, 3}, max_dim::Int)::Array{Float3
     return out
 end
 
+function _ref_to_f32(ref::Array{T, 3}, inv_max::Float32)::Array{Float32, 3} where {T<:Unsigned}
+    h, w, _ = size(ref)
+    out = Array{Float32, 3}(undef, h, w, 3)
+    Threads.@threads for c in 1:w
+        @inbounds for r in 1:h
+            out[r, c, 1] = Float32(ref[r, c, 1]) * inv_max
+            out[r, c, 2] = Float32(ref[r, c, 2]) * inv_max
+            out[r, c, 3] = Float32(ref[r, c, 3]) * inv_max
+        end
+    end
+    return out
+end
+
 """
     convert_dng(path::AbstractString; params::PipelineParams=PipelineParams(), engine::Symbol=:julia, output_bps::Int=8) -> PipelineResult
 
@@ -932,19 +959,9 @@ function convert_dng(
         push!(timings, "libraw_dcraw_process" => (time_ns() - t0) / 1.0e6)
 
         t0 = time_ns()
-        h, w, _ = size(ref)
         inv_max = output_bps == 16 ? (1.0f0 / 65535.0f0) : (1.0f0 / 255.0f0)
-        img = Array{Float32, 3}(undef, h, w, 3)
-        Threads.@threads for c in 1:w
-            @inbounds for r in 1:h
-                img[r, c, 1] = Float32(ref[r, c, 1]) * inv_max
-                img[r, c, 2] = Float32(ref[r, c, 2]) * inv_max
-                img[r, c, 3] = Float32(ref[r, c, 3]) * inv_max
-            end
-        end
-        if params.preview_max_dim > 0
-            img = _downsample_rgb_f32(img, params.preview_max_dim)
-        end
+        img_full = _ref_to_f32(ref, inv_max)
+        img = params.preview_max_dim > 0 ? _downsample_rgb_f32(img_full, params.preview_max_dim) : img_full
         push!(timings, "convert_float32" => (time_ns() - t0) / 1.0e6)
 
         hr, hg, hb = _compute_rgb_histograms(img)

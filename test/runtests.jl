@@ -406,6 +406,30 @@ end
         @test size(zoom_img, 2) == 256
         @test size(zoom_img, 1) == 192
         @test size(zoom_img, 3) == 3
+
+        # Regression: zero Core.Box data race under multithreading in render_raw_view (:bayer_color)
+        raw_q3_view = decode_raw(Q3_PATH)
+        calib_q3_view = calibs["q3"]
+        for (rw, cal, x0, y0) in ((raw_q3_view, calib_q3_view, 5450, 1974), (raw_m240, calib_m240, 2900, 1950))
+            v = render_raw_view(rw, cal; mode=:bayer_color, x=x0, y=y0, w=136, h=68, out_w=136, stretch=:auto)
+            @test size(v) == (68, 136, 3)
+            parity_ok = true
+            pat = rw.cfa_pattern
+            for r in 1:68, c in 1:136
+                sx = x0 + c - 1
+                sy = y0 + r - 1
+                col = pat[((sy & 1) << 1) + (sx & 1) + 1]
+                r8, g8, b8 = v[r, c, 1], v[r, c, 2], v[r, c, 3]
+                if col == 0x00
+                    (g8 == 0 && b8 == 0) || (parity_ok = false; break)
+                elseif col == 0x01
+                    (r8 == 0 && b8 == 0) || (parity_ok = false; break)
+                else
+                    (r8 == 0 && g8 == 0) || (parity_ok = false; break)
+                end
+            end
+            @test parity_ok
+        end
     end
 
     # =========================================================================
