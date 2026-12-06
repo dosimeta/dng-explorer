@@ -472,6 +472,14 @@ end
         @test size(res_lr.image, 3) == 3
         @test all(isfinite, res_lr.image)
 
+        # Regression: Q3 Orientation=8 matches LibRaw upright portrait & DefaultCrop excludes right-edge sensor junk
+        res_q3_julia = convert_dng(Q3_PATH; params=PipelineParams(preview_max_dim=1400), engine=:julia)
+        res_q3_libraw = convert_dng(Q3_PATH; params=PipelineParams(preview_max_dim=1400), engine=:libraw)
+        @test res_q3_julia.height > res_q3_julia.width
+        @test res_q3_libraw.height > res_q3_libraw.width
+        @test isapprox(res_q3_julia.width / res_q3_julia.height, res_q3_libraw.width / res_q3_libraw.height; atol=0.01)
+        @test maximum(res_q3_julia.image[1, :, 1]) < 0.8f0 # no bright magenta border bleed from raw cols 9529..9536
+
         # encode_png_bytes for both Float32 and UInt8
         res_small = run_pipeline(raw_m240, calib_m240, PipelineParams(preview_max_dim=320))
         png_f32 = encode_png_bytes(res_small.image)

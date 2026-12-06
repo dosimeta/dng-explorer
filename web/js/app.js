@@ -12,6 +12,7 @@ const state = {
   files: [],
   currentFile: null, // file id (rel_path or abs path)
   activeTab: "overview",
+  overviewRenderedFile: null,
   cache: new Map(),  // fileId -> { structure, previews, calibration, rawStats }
 };
 
@@ -24,7 +25,7 @@ function getFileCache(fileId) {
 
 // ---------- Cross-tab Navigation Helpers ----------
 
-export function switchTab(tabName) {
+export function switchTab(tabName, options = {}) {
   state.activeTab = tabName;
   document.querySelectorAll(".tab-btn").forEach((btn) => {
     const active = btn.dataset.tab === tabName;
@@ -34,15 +35,24 @@ export function switchTab(tabName) {
   document.querySelectorAll(".tab-panel").forEach((panel) => {
     panel.classList.toggle("active", panel.dataset.panel === tabName);
   });
-  if (state.currentFile) {
-    ensureTabLoaded(tabName, state.currentFile);
+  if (state.currentFile && !options.skipLoad) {
+    return ensureTabLoaded(tabName, state.currentFile);
   }
+  return Promise.resolve();
 }
 
 export async function jumpToHex(offset, length = 512, label = "") {
   if (!state.currentFile) return;
-  switchTab("overview");
-  await loadHexSlice(state.currentFile, offset, length, label);
+  const fileId = state.currentFile;
+  const wasOverview = state.activeTab === "overview";
+  if (!wasOverview) {
+    switchTab("overview", { skipLoad: true });
+    if (state.overviewRenderedFile !== fileId) {
+      await ensureTabLoaded("overview", fileId, { skipDefaultHex: true });
+    }
+  }
+  if (state.currentFile !== fileId) return;
+  await loadHexSlice(fileId, offset, length, label);
   const card = document.getElementById("hex-inspector-card");
   if (card) {
     card.scrollIntoView({ behavior: "smooth", block: "nearest" });
@@ -103,15 +113,21 @@ function updateTopbarMeta(doc) {
   `;
 }
 
-async function ensureTabLoaded(tabName, fileId) {
+async function ensureTabLoaded(tabName, fileId, options = {}) {
   if (!fileId) return;
   try {
     if (tabName === "overview") {
       const doc = await fetchStructure(fileId);
       if (state.currentFile !== fileId) return;
       updateTopbarMeta(doc);
-      renderOverview(doc, { onJumpToHex: jumpToHex });
-      await loadHexSlice(fileId, 0, 512, "TIFF Header");
+      const isNewOverview = state.overviewRenderedFile !== fileId;
+      if (isNewOverview) {
+        state.overviewRenderedFile = fileId;
+        renderOverview(doc, { onJumpToHex: jumpToHex });
+        if (!options.skipDefaultHex) {
+          await loadHexSlice(fileId, 0, 512, "TIFF Header");
+        }
+      }
     } else if (tabName === "ifd") {
       const doc = await fetchStructure(fileId);
       if (state.currentFile !== fileId) return;
@@ -280,6 +296,7 @@ function init() {
 
   document.getElementById("btn-refresh-files").addEventListener("click", () => {
     state.cache.clear();
+    state.overviewRenderedFile = null;
     refreshFileList();
     showToast("Rescanned workspace DNG files", "info", 2000);
   });

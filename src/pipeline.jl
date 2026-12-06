@@ -623,6 +623,97 @@ function _apply_default_crop(
 end
 
 """
+    _apply_orientation(img::Array{Float32, 3}, orientation::Int) -> Array{Float32, 3}
+
+Applies TIFF/EXIF Orientation tag (1..8) to an `(H, W, 3)` image so Pure-Julia output
+matches LibRaw Reference and upright viewing geometry.
+"""
+function _apply_orientation(img::Array{Float32, 3}, orientation::Int)::Array{Float32, 3}
+    (orientation <= 1 || orientation > 8) && return img
+    h, w, _ = size(img)
+    if orientation == 2 # Flip horizontal
+        out = Array{Float32, 3}(undef, h, w, 3)
+        Threads.@threads for c in 1:w
+            sc = w - c + 1
+            @inbounds for r in 1:h
+                out[r, c, 1] = img[r, sc, 1]
+                out[r, c, 2] = img[r, sc, 2]
+                out[r, c, 3] = img[r, sc, 3]
+            end
+        end
+        return out
+    elseif orientation == 3 # Rotate 180
+        out = Array{Float32, 3}(undef, h, w, 3)
+        Threads.@threads for c in 1:w
+            sc = w - c + 1
+            @inbounds for r in 1:h
+                sr = h - r + 1
+                out[r, c, 1] = img[sr, sc, 1]
+                out[r, c, 2] = img[sr, sc, 2]
+                out[r, c, 3] = img[sr, sc, 3]
+            end
+        end
+        return out
+    elseif orientation == 4 # Flip vertical
+        out = Array{Float32, 3}(undef, h, w, 3)
+        Threads.@threads for c in 1:w
+            @inbounds for r in 1:h
+                sr = h - r + 1
+                out[r, c, 1] = img[sr, c, 1]
+                out[r, c, 2] = img[sr, c, 2]
+                out[r, c, 3] = img[sr, c, 3]
+            end
+        end
+        return out
+    elseif orientation == 5 # Transpose
+        out = Array{Float32, 3}(undef, w, h, 3)
+        Threads.@threads for r in 1:h
+            @inbounds for c in 1:w
+                out[c, r, 1] = img[r, c, 1]
+                out[c, r, 2] = img[r, c, 2]
+                out[c, r, 3] = img[r, c, 3]
+            end
+        end
+        return out
+    elseif orientation == 6 # Rotate 90 CW
+        out = Array{Float32, 3}(undef, w, h, 3)
+        Threads.@threads for r in 1:h
+            dc = h - r + 1
+            @inbounds for c in 1:w
+                out[c, dc, 1] = img[r, c, 1]
+                out[c, dc, 2] = img[r, c, 2]
+                out[c, dc, 3] = img[r, c, 3]
+            end
+        end
+        return out
+    elseif orientation == 7 # Transverse
+        out = Array{Float32, 3}(undef, w, h, 3)
+        Threads.@threads for r in 1:h
+            dc = h - r + 1
+            @inbounds for c in 1:w
+                dr = w - c + 1
+                out[dr, dc, 1] = img[r, c, 1]
+                out[dr, dc, 2] = img[r, c, 2]
+                out[dr, dc, 3] = img[r, c, 3]
+            end
+        end
+        return out
+    elseif orientation == 8 # Rotate 270 CW (90 CCW)
+        out = Array{Float32, 3}(undef, w, h, 3)
+        Threads.@threads for r in 1:h
+            @inbounds for c in 1:w
+                dr = w - c + 1
+                out[dr, r, 1] = img[r, c, 1]
+                out[dr, r, 2] = img[r, c, 2]
+                out[dr, r, 3] = img[r, c, 3]
+            end
+        end
+        return out
+    end
+    return img
+end
+
+"""
     run_pipeline(raw::RawSensorData, calib::ColorCalibration, params::PipelineParams=PipelineParams()) -> PipelineResult
 
 Executes the educational step-by-step pure-Julia raw conversion pipeline up to `params.stage`
@@ -649,12 +740,42 @@ function run_pipeline(
     timings = Pair{String, Float64}[]
 
     sensor_h, sensor_w = size(raw.raw)
+    cropped_at_stage1 = false
     if params.crop_rect !== nothing
         rx, ry, rw, rh = params.crop_rect
         rx0 = clamp(rx & ~1, 0, max(0, sensor_w - 2))
         ry0 = clamp(ry & ~1, 0, max(0, sensor_h - 2))
         rw0 = clamp(rw, 2, sensor_w - rx0)
         rh0 = clamp(rh, 2, sensor_h - ry0)
+    elseif params.apply_crop && calib.default_crop_size !== nothing
+        ox_f, oy_f = calib.default_crop_origin
+        cw_f, ch_f = calib.default_crop_size
+        if cw_f >= 2.0 && ch_f >= 2.0
+            # Keep ROI strictly inside DefaultCrop with even origin to preserve 2x2 Bayer phase
+            # and prevent non-image sensor borders from bleeding into preview downsampling.
+            rx0 = clamp(ceil(Int, ox_f), 0, max(0, sensor_w - 2))
+            if isodd(rx0) && rx0 + 1 <= sensor_w - 2
+                rx0 += 1
+            else
+                rx0 = rx0 & ~1
+            end
+            ry0 = clamp(ceil(Int, oy_f), 0, max(0, sensor_h - 2))
+            if isodd(ry0) && ry0 + 1 <= sensor_h - 2
+                ry0 += 1
+            else
+                ry0 = ry0 & ~1
+            end
+            x_end = clamp(floor(Int, ox_f + cw_f), rx0 + 2, sensor_w)
+            y_end = clamp(floor(Int, oy_f + ch_f), ry0 + 2, sensor_h)
+            rw0 = max(2, (x_end - rx0) & ~1)
+            rh0 = max(2, (y_end - ry0) & ~1)
+            cropped_at_stage1 = true
+        else
+            rx0 = 0
+            ry0 = 0
+            rw0 = sensor_w
+            rh0 = sensor_h
+        end
     else
         rx0 = 0
         ry0 = 0
@@ -672,6 +793,8 @@ function run_pipeline(
         end
     end
 
+    should_orient = (params.crop_rect === nothing && calib.orientation in 2:8)
+
     # Stage 1: Linearize + Black/White Normalization
     t0 = time_ns()
     mosaic = _stage_normalize_mosaic(raw, calib, rx0, ry0, rw0, rh0, block_stride)
@@ -679,6 +802,7 @@ function run_pipeline(
 
     if params.stage === :raw_norm
         img = _mosaic_to_visual_rgb(mosaic, raw.cfa_pattern)
+        should_orient && (img = _apply_orientation(img, calib.orientation))
         hr, hg, hb = _compute_rgb_histograms(img)
         total_ms = (time_ns() - t_total_start) / 1.0e6
         return PipelineResult(img, size(img, 2), size(img, 1), params.stage, params.demosaic, timings, total_ms, hr, hg, hb)
@@ -692,6 +816,7 @@ function run_pipeline(
 
     if params.stage === :white_balance
         img = _mosaic_to_visual_rgb(mosaic, raw.cfa_pattern)
+        should_orient && (img = _apply_orientation(img, calib.orientation))
         hr, hg, hb = _compute_rgb_histograms(img)
         total_ms = (time_ns() - t_total_start) / 1.0e6
         return PipelineResult(img, size(img, 2), size(img, 1), params.stage, params.demosaic, timings, total_ms, hr, hg, hb)
@@ -709,6 +834,7 @@ function run_pipeline(
     push!(timings, "demosaic ($(params.demosaic))" => (time_ns() - t0) / 1.0e6)
 
     if params.stage === :demosaic
+        should_orient && (rgb = _apply_orientation(rgb, calib.orientation))
         hr, hg, hb = _compute_rgb_histograms(rgb)
         total_ms = (time_ns() - t_total_start) / 1.0e6
         return PipelineResult(rgb, size(rgb, 2), size(rgb, 1), params.stage, params.demosaic, timings, total_ms, hr, hg, hb)
@@ -721,17 +847,19 @@ function run_pipeline(
     push!(timings, "color_matrix ($(params.color_space))" => (time_ns() - t0) / 1.0e6)
 
     if params.stage === :color_matrix
+        should_orient && (rgb = _apply_orientation(rgb, calib.orientation))
         hr, hg, hb = _compute_rgb_histograms(rgb)
         total_ms = (time_ns() - t_total_start) / 1.0e6
         return PipelineResult(rgb, size(rgb, 2), size(rgb, 1), params.stage, params.demosaic, timings, total_ms, hr, hg, hb)
     end
 
-    # Stage 5: Exposure, Tone Mapping & Default Crop
+    # Stage 5: Exposure, Tone Mapping & Orientation
     t0 = time_ns()
     _stage_exposure_and_tone!(rgb, calib, params)
-    if params.apply_crop && params.crop_rect === nothing
+    if params.apply_crop && params.crop_rect === nothing && !cropped_at_stage1
         rgb = _apply_default_crop(rgb, raw, calib)
     end
+    should_orient && (rgb = _apply_orientation(rgb, calib.orientation))
     push!(timings, "tone_curve ($(params.tone_curve))" => (time_ns() - t0) / 1.0e6)
 
     hr, hg, hb = _compute_rgb_histograms(rgb)

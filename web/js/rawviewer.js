@@ -49,7 +49,9 @@ function cfaLabelAt(sx, sy) {
   const code = pat[r * 2 + c];
   if (code === 0) return "R";
   if (code === 2) return "B";
-  return r === 0 ? "G1" : "G2";
+  // Match src/analysis.jl: G1 is green on the R row, G2 is green on the B row.
+  const row0HasR = pat[0] === 0 || pat[1] === 0;
+  return (r === 0) === row0HasR ? "G1" : "G2";
 }
 
 function getCanvasSize() {

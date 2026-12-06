@@ -78,6 +78,45 @@ function pickBestEmbeddedPreview(previews) {
   return best;
 }
 
+function loadOrientedImageUrl(url, orientation) {
+  if (!orientation || orientation <= 1 || orientation > 8) {
+    return Promise.resolve(url);
+  }
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      const iw = img.naturalWidth;
+      const ih = img.naturalHeight;
+      if (!iw || !ih) {
+        resolve(url);
+        return;
+      }
+      const swap = orientation >= 5 && orientation <= 8;
+      const maxDim = 1600;
+      const scale = Math.min(1, maxDim / Math.max(iw, ih));
+      const dw = Math.max(1, Math.round(iw * scale));
+      const dh = Math.max(1, Math.round(ih * scale));
+      const canvas = document.createElement("canvas");
+      canvas.width = swap ? dh : dw;
+      canvas.height = swap ? dw : dh;
+      const ctx = canvas.getContext("2d");
+      switch (orientation) {
+        case 2: ctx.transform(-1, 0, 0, 1, dw, 0); break;
+        case 3: ctx.transform(-1, 0, 0, -1, dw, dh); break;
+        case 4: ctx.transform(1, 0, 0, -1, 0, dh); break;
+        case 5: ctx.transform(0, 1, 1, 0, 0, 0); break;
+        case 6: ctx.transform(0, 1, -1, 0, dh, 0); break;
+        case 7: ctx.transform(0, -1, -1, 0, dh, dw); break;
+        case 8: ctx.transform(0, -1, 1, 0, 0, dw); break;
+      }
+      ctx.drawImage(img, 0, 0, dw, dh);
+      resolve(canvas.toDataURL("image/jpeg", 0.92));
+    };
+    img.onerror = () => resolve(url);
+    img.src = url;
+  });
+}
+
 async function ensureComparisonSource() {
   const secImg = document.getElementById("pipe-img-secondary");
   updateCompareVisibility();
@@ -92,7 +131,17 @@ async function ensureComparisonSource() {
       showToast("This DNG has no embedded preview image to compare against.", "info");
       return;
     }
-    secImg.src = best.image_url;
+    const orient = pipeState.calib?.orientation || 1;
+    const cacheKey = `${pipeState.fileId}::${best.ifd_path}::${orient}`;
+    if (pipeState.embeddedCacheKey === cacheKey && pipeState.embeddedDataUrl) {
+      secImg.src = pipeState.embeddedDataUrl;
+    } else {
+      const orientedSrc = await loadOrientedImageUrl(best.image_url, orient);
+      if (pipeState.compareMode !== "embedded") return;
+      pipeState.embeddedCacheKey = cacheKey;
+      pipeState.embeddedDataUrl = orientedSrc;
+      secImg.src = orientedSrc;
+    }
     if (!best.is_full_size) {
       showToast(`Comparing against largest embedded preview (${best.width}×${best.height})`, "info", 2800);
     }
