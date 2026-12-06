@@ -348,27 +348,6 @@ function _tag_int_val(node::Union{IfdNode, Nothing}, id::UInt16, default::Int=0)
     return default
 end
 
-function _downsample_rgb_f32(img::Array{Float32, 3}, max_dim::Int)::Array{Float32, 3}
-    h, w, c = size(img)
-    (max_dim <= 0 || max(h, w) <= max_dim) && return img
-    scale = max_dim / max(h, w)
-    out_h = max(1, round(Int, h * scale))
-    out_w = max(1, round(Int, w * scale))
-    out = Array{Float32, 3}(undef, out_h, out_w, c)
-    y_step = h / out_h
-    x_step = w / out_w
-    Threads.@threads for oy in 1:out_h
-        sy = clamp(floor(Int, (oy - 0.5) * y_step) + 1, 1, h)
-        @inbounds for ox in 1:out_w
-            sx = clamp(floor(Int, (ox - 0.5) * x_step) + 1, 1, w)
-            out[oy, ox, 1] = img[sy, sx, 1]
-            out[oy, ox, 2] = img[sy, sx, 2]
-            out[oy, ox, 3] = img[sy, sx, 3]
-        end
-    end
-    return out
-end
-
 # ---------------------------------------------------------------------------
 # Static File Serving
 # ---------------------------------------------------------------------------
