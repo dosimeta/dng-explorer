@@ -39,6 +39,20 @@ Built with zero frontend build tooling (pure Julia + `HTTP.jl` + vanilla ES Modu
 
 ---
 
+## Documentation
+
+Complete user and technical interpretation guides for every Web UI tab, global controls, and end-to-end workflows live in **[docs/README.md](docs/README.md)**:
+
+- [Documentation Index & Workflow Recipes](docs/README.md)
+- [Tab 1 — Overview & Byte Map](docs/01-overview-and-bytemap.md)
+- [Tab 2 — IFD & Tag Explorer](docs/02-ifd-and-tag-explorer.md)
+- [Tab 3 — Previews & Color Calibration](docs/03-previews-and-calibration.md)
+- [Tab 4 — Raw Sensor Inspector](docs/04-raw-sensor-inspector.md)
+- [Tab 5 — Conversion Pipeline](docs/05-conversion-pipeline.md)
+- [Tab 6 — Noise Analysis](docs/06-noise-analysis.md)
+
+---
+
 ## Requirements & Installation
 
 - **Julia 1.10+** (tested on Julia 1.13; recommended to launch with `-t auto` for multithreaded raw analysis and demosaicing)
