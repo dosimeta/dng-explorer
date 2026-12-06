@@ -10,6 +10,9 @@
 
 ## UI Anatomy & Controls
 
+![Tab 3 — Previews, White Balance & ProfileToneCurve on Leica Q3](images/03-previews-calibration.png)
+*Top of Tab 3 on Leica Q3 (`Q1002754.DNG`): all three direct-extracted embedded JPEG previews (`720×480`, `1620×1080`, and `9520×6336` Full-Size), White Balance & Photometry panel (`5166 K`, `Tint +0.0041`, `BlackLevel [512, 512, 512, 512]`, `WhiteLevel 16,383`), and the `ProfileToneCurve` SVG plot.*
+
 Tab 3 is organized into four stacked sections (the middle two sit side by side on wide screens): **Embedded Previews & Thumbnails**, **White Balance & Photometry** + **ProfileToneCurve**, **Color Calibration Matrices (DNG Ch. 6)**, and **DNG Opcode Lists**.
 
 ### 1. Embedded Previews & Thumbnails
@@ -64,6 +67,9 @@ Values are formatted to 4 decimal places; **positive entries are tinted green** 
 - **Header:** `DNG Opcode Lists` with the total opcode count across all three lists.
 - **Three cards:** `OpcodeList1` (Raw), `OpcodeList2` (Post-Linearization), `OpcodeList3` (Post-Demosaic), each with a per-list count badge.
 - Empty lists show `Empty (0 opcodes)`. Populated lists show one block per opcode with `#<id> <Name>`, a `v<version> · <param_bytes> B` badge, `Flags: <n>`, and a formatted JSON block of the decoded binary parameters.
+
+![Tab 3 — DNG Chapter 6 Color Matrices & Decoded OpcodeList3 on Leica Q3](images/03-calibration-matrices-opcodes.png)
+*Lower half of Tab 3 on Leica Q3 (`Q1002754.DNG`): `ColorMatrix1` (StdA 2856 K), `ColorMatrix2` (D65 6504 K), interpolated `Camera → XYZ (D50)`, Bradford-adapted `Camera → Linear sRGB` and `Camera → Display P3`, and the decoded 164-byte `OpcodeList3` `#1 WarpRectilinear` parameters.*
 
 ---
 

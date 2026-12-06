@@ -8,6 +8,9 @@
 
 > **Jump to:** [Why raw?](#1-why-pre-demosaic-linear-raw-analysis-is-uniquely-accurate) · [Methodology](#2-methodology-what-srcnoisejl-actually-does) · [Caveats](#3-single-frame-estimation-caveats) · [KPI cards](#4-the-six-kpi-cards) · [PTC](#5-photon-transfer-curve-ptc-log-log) · [SNR vs. EV](#6-snr-vs-exposure-ev-below-clip) · [Heatmap](#7-spatial-noise-map) · [Patch Inspector](#8-raw-patch-inspector) · [Model table](#9-per-channel-poissongaussian-model-table) · [Hot pixels](#10-isolated-hot--outlier-pixels) · [Workflow](#11-suggested-workflow)
 
+![Tab 6 — Raw Noise Analysis KPI Cards, PTC & SNR vs Exposure on Leica M EV1](images/06-noise-analysis-ptc.png)
+*Top of Tab 6 on Leica M EV1 (`L1000291.DNG`): 6 KPI summary cards (`1.95 DN` G1 read noise, `12.95 EV` engineering DR, `46,420 e⁻` estimated FWC), log–log Photon Transfer Curve (`R² = 0.988`) with slope-`0.5` shot-noise guide, and SNR vs. Exposure (EV) with 20 dB and 30 dB thresholds.*
+
 ---
 
 ## 1. Why pre-demosaic linear raw analysis is uniquely accurate
@@ -233,6 +236,9 @@ Reading tips:
 ---
 
 ## 7. Spatial Noise Map
+
+![Tab 6 — Spatial Noise Map, Raw Patch Residual Inspector & Per-Channel Model on Leica M EV1](images/06-noise-analysis-spatial.png)
+*Lower half of Tab 6 on Leica M EV1 (`L1000291.DNG`): Inferno spatial noise heatmap with quiet-zone presets and active patch marker, `64×64` amplified ±3σ high-pass CFA grain residual, full 4-channel Poisson–Gaussian model table (`R² = 0.988–0.995`), and isolated hot-pixel detector.*
 
 **Panel:** *Spatial Noise Map — Click anywhere on the sensor map to inspect local raw noise & grain residual.* A false-color heatmap of the whole active sensor, built from the **`G1`** tile grid (each map cell = one 32 × 32-pixel tile). It uses the **Inferno** palette (dark indigo → magenta → crimson → amber → pale yellow) with a **Low … High** color bar underneath.
 

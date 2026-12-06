@@ -10,6 +10,9 @@ julia -t auto --project=. bin/dng-explorer.jl serve --port 8080
 
 Then open **http://127.0.0.1:8080** in your browser.
 
+![DngExplorer.jl Overview & Byte Map on Leica M EV1](images/01-overview-bytemap.png)
+*Tab 1 (Overview & Byte Map) inspecting a 69.5 MB Leica M EV1 DNG — showing the 100%-coverage proportional byte map and click-to-inspect Hex + ASCII viewer.*
+
 ---
 
 ## Explorer Tabs

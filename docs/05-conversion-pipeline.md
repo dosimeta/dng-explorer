@@ -23,6 +23,9 @@ Everything on this tab is re-rendered by the Julia server on demand. The preview
 
 ## Layout at a glance
 
+![Tab 5 — Conversion Pipeline 200% Split-Screen RCD vs Bilinear on Leica Q3](images/05-pipeline-split-200.png)
+*Tab 5 on Leica Q3 (`Q1002754.DNG`) at `200%` native 1:1 sensor ROI (`446×268` crop of `6336×9520`, rendered in `10.4 ms`): Split-Screen comparison between `Pure-Julia (bilinear)` on the left and `Pure-Julia (rcd)` on the right, with the corner Navigator Minimap and 5-stage stepper above.*
+
 | Area | What it holds |
 |---|---|
 | **Stepper** (top card) | Five buttons: `1 Raw Norm` → `2 White Balance` → `3 Demosaic` → `4 Color Matrix` → `5 Final`. The active stage is highlighted. `5 Final` is selected when the tab first opens. |
@@ -300,6 +303,9 @@ Replaces the picture with a **per-pixel absolute difference** image `|reference 
 
 > [!NOTE]
 > The difference is computed in the browser from the two **8-bit PNG images** as they are displayed. It is a measure of the *visible* difference, in 0–255 code values, for exactly the region on screen (the full Fit image, or the zoomed ROI).
+
+![Tab 5 — 400% Amplified Difference View (|Bilinear − RCD| × 10) on Leica Q3](images/05-pipeline-diff-400.png)
+*Tab 5 at `400%` in `Diff |A−B| × 10` mode (`4.8 ms`): `|Pure-Julia (bilinear) − Pure-Julia (rcd)| × 10` exposes bilinear's magenta/blue false-color zippering along high-contrast diagonal statue edges (`MAE 1.12 · RMSE 2.78 · Max Δ 47`).*
 
 ### Interpreting MAE, RMSE and Max Δ
 

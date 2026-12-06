@@ -6,6 +6,9 @@
 
 **Contents:** [UI anatomy](#ui-anatomy--controls) · [Interpreting the byte map](#how-to-interpret-the-visualizations--numbers) · [Practical examples](#practical-examples--diagnostic-tips)
 
+![Tab 1 — Overview & Byte Map on Leica M EV1](images/01-overview-bytemap.png)
+*Leica M EV1 (`L1000291.DNG`): summary cards, proportional byte-layout bar highlighting 18.26 MB of embedded previews alongside 50.56 MB of lossless-JPEG raw CFA data, segment table, and Hex + ASCII inspector jumped to the `SubIFD[1]` JPEG SOI (`ff d8 ff db`) at `0x00005C00`.*
+
 ---
 
 ## UI Anatomy & Controls

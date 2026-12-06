@@ -6,6 +6,9 @@
 
 **Contents:** [UI anatomy](#ui-anatomy--controls) · [Interpreting IFDs & tags](#how-to-interpret-the-visualizations--numbers) · [Practical examples](#practical-examples--diagnostic-tips)
 
+![Tab 2 — IFD & Tag Explorer on Leica Q3](images/02-ifd-explorer.png)
+*Leica Q3 (`Q1002754.DNG`): expandable IFD hierarchy (`IFD0`, `SubIFD[0..2]`, `ExifIFD`, 73-tag `MakerNote`, `GPSIFD`), live cross-IFD tag search, `XMP XML` viewer toggle, and clickable byte offsets linking directly into Tab 1's Hex Inspector.*
+
 ---
 
 ## UI Anatomy & Controls
