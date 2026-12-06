@@ -186,9 +186,12 @@ function selectSpan(idx, span) {
     seg.classList.toggle("selected", Number(seg.dataset.spanIdx) === idx);
   });
   if (currentCallbacks.onJumpToHex && span) {
-    const len = Math.min(Math.max(span.length, 64), 1024);
+    const fetchLen = Math.min(Math.max(span.length, 256), 1024);
     const lbl = `${span.ifd_path ? span.ifd_path + " · " : ""}${span.label}`;
-    currentCallbacks.onJumpToHex(span.offset, len, lbl);
+    const highlightRange = span.length > 0
+      ? { start: span.offset, end: span.offset + span.length }
+      : null;
+    currentCallbacks.onJumpToHex(span.offset, fetchLen, lbl, highlightRange);
   }
 }
 

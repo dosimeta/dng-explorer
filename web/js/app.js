@@ -42,7 +42,7 @@ export function switchTab(tabName, options = {}) {
   return Promise.resolve();
 }
 
-export async function jumpToHex(offset, length = 512, label = "") {
+export async function jumpToHex(offset, length = 512, label = "", highlightRange = null) {
   if (!state.currentFile) return;
   const fileId = state.currentFile;
   const wasOverview = state.activeTab === "overview";
@@ -53,7 +53,7 @@ export async function jumpToHex(offset, length = 512, label = "") {
     }
   }
   if (state.currentFile !== fileId) return;
-  await loadHexSlice(fileId, offset, length, label);
+  await loadHexSlice(fileId, offset, length, label, highlightRange);
   const card = document.getElementById("hex-inspector-card");
   if (card) {
     card.scrollIntoView({ behavior: "smooth", block: "nearest" });
@@ -126,7 +126,7 @@ async function ensureTabLoaded(tabName, fileId, options = {}) {
         state.overviewRenderedFile = fileId;
         renderOverview(doc, { onJumpToHex: jumpToHex });
         if (!options.skipDefaultHex) {
-          await loadHexSlice(fileId, 0, 512, "TIFF Header");
+          await loadHexSlice(fileId, 0, 512, "TIFF Header", { start: 0, end: 8 });
         }
       }
     } else if (tabName === "ifd") {

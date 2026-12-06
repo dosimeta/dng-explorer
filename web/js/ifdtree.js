@@ -91,7 +91,7 @@ function renderIfdCards() {
           <td><strong>${escapeHtml(t.name)}</strong></td>
           <td class="mono muted-sm">${escapeHtml(t.type_name)} [${t.count}]</td>
           <td>
-            <button class="offset-link" data-offset="${t.value_offset}" data-len="${Math.max(16, Math.min(t.byte_length || 64, 1024))}" data-label="${escapeHtml(node.path + " · " + t.name)}" title="Jump to value offset in Hex Viewer">
+            <button class="offset-link" data-offset="${t.value_offset}" data-len="${Math.max(256, Math.min(t.byte_length || 256, 1024))}" data-hl-len="${t.byte_length || 0}" data-label="${escapeHtml(node.path + " · " + t.name)}" title="Jump to value offset in Hex Viewer">
               ${formatHex(t.value_offset)}
             </button>
           </td>
@@ -111,7 +111,7 @@ function renderIfdCards() {
           </div>
           <div class="btn-group" style="align-items:center;gap:10px">
             <span class="mono muted-sm">${formatBytes(node.byte_length)}</span>
-            <button class="offset-link" data-offset="${node.offset}" data-len="${Math.max(64, Math.min(node.byte_length || 256, 1024))}" data-label="${escapeHtml(node.path + " Table")}" title="Inspect IFD table bytes in Hex Viewer">
+            <button class="offset-link" data-offset="${node.offset}" data-len="${Math.max(256, Math.min(node.byte_length || 256, 1024))}" data-hl-len="${node.byte_length || 0}" data-label="${escapeHtml(node.path + " Table")}" title="Inspect IFD table bytes in Hex Viewer">
               @ ${formatHex(node.offset)}
             </button>
           </div>
@@ -154,8 +154,10 @@ function renderIfdCards() {
       e.stopPropagation();
       const off = Number(btn.dataset.offset);
       const len = Number(btn.dataset.len) || 256;
+      const hlLen = Number(btn.dataset.hlLen) || 0;
       const lbl = btn.dataset.label || "";
-      if (callbacks.onJumpToHex) callbacks.onJumpToHex(off, len, lbl);
+      const highlightRange = hlLen > 0 ? { start: off, end: off + hlLen } : null;
+      if (callbacks.onJumpToHex) callbacks.onJumpToHex(off, len, lbl, highlightRange);
     });
   });
 }

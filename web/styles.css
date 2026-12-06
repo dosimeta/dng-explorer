@@ -800,8 +800,16 @@ input[type="range"] {
   background: rgba(255, 255, 255, 0.04);
 }
 
-.hex-line.highlight-line {
-  background: rgba(224, 79, 62, 0.16);
+.hex-hl {
+  background: rgba(224, 79, 62, 0.28);
+  color: #ffffff;
+  border-radius: 2px;
+  box-shadow: 0 0 0 1px rgba(224, 79, 62, 0.45);
+}
+
+.hex-ascii .hex-hl {
+  background: rgba(224, 79, 62, 0.28);
+  color: #ffd0ca;
 }
 
 .hex-addr {
