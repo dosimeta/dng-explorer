@@ -9,7 +9,7 @@
 > **Jump to:** [Concepts](#1-concepts) · [Controls](#2-the-viewer-toolbar) · [Navigation](#3-pan-zoom--navigator-minimap) · [Probe](#4-live-pixel-probe) · [Sensor Info](#5-sensor-info-card) · [Histogram](#6-raw-sensor-channel-histogram) · [Statistics](#7-per-channel-statistics-table) · [Practical recipes](#8-practical-interpretation-tips) · [Technical notes](#9-technical-notes--faithful-details)
 
 ![Tab 4 — Raw Sensor Inspector at 16x Zoom on Leica Q3](images/04-raw-sensor-inspector.png)
-*Tab 4 on Leica Q3 (`Q1002754.DNG`) at `16×` magnification: crisp `RGGB` Bayer photosite grid with `R`/`G1`/`G2`/`B` labels, bottom-right Navigator Minimap, Live Pixel Probe showing untouched `DN = 1547` (`BlackLevel 512.0`, `Black-Subtracted 1035.0`) at `(4768, 3171)`, and its 5×5 sensor neighborhood.*
+*Tab 4 on Leica Q3 (`Q1002754.DNG`) at `16×` magnification: pixel-aligned `RGGB` Bayer photosite grid with `R`/`G1`/`G2`/`B` labels, bottom-right Navigator Minimap, Live Pixel Probe showing untouched `DN = 1571` (`BlackLevel 512.0`, `Black-Subtracted 1059.0`) at `(4770, 3172)`, and its 5×5 sensor neighborhood.*
 
 ---
 

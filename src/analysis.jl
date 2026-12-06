@@ -553,7 +553,7 @@ function render_raw_view(
     end
 
     out_w_actual = max(1, out_w)
-    out_h = max(1, round(Int, out_w_actual * (vh / vw)))
+    out_h = out_w_actual == vw ? vh : max(1, round(Int, out_w_actual * (vh / vw)))
 
     wl = Float32(_effective_white_level(raw, calib))
     bl00 = Float32(_phase_black_level(calib.black_level, 1, 1))

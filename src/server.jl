@@ -759,7 +759,7 @@ function _handle_raw_view(state::ServerState, q::AbstractDict)
     y = _parse_int_param(q, "y", 0)
     w = _parse_int_param(q, "w", 0)
     h = _parse_int_param(q, "h", 0)
-    out_w = clamp(_parse_int_param(q, "out_w", 1024), 16, 4096)
+    out_w = clamp(_parse_int_param(q, "out_w", 1024), 2, 4096)
 
     doc = _get_doc(state, path)
     calib = _get_calib(state, path, doc)

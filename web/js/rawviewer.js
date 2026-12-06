@@ -286,7 +286,10 @@ async function fetchViewportImage() {
   const alignedW = Math.min(rawState.sensorW - alignedX, roiW + (x0 % 2) + 1);
   const alignedH = Math.min(rawState.sensorH - alignedY, roiH + (y0 % 2) + 1);
 
-  const outW = Math.min(1600, Math.max(64, Math.min(alignedW, Math.ceil(w * 1.15))));
+  // When zoomed in, request exact 1:1 sensor pixel width (outW === alignedW) so zero pixels
+  // are duplicated or phase-shifted relative to the CFA grid overlay at 16x–48x zoom.
+  const maxOut = Math.min(1600, Math.ceil(w * 1.15));
+  const outW = alignedW <= maxOut ? Math.max(2, alignedW) : maxOut;
 
   const badge = document.getElementById("raw-loading-badge");
   badge.textContent = "Rendering Bayer view…";
