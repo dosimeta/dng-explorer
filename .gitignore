@@ -1,0 +1,22 @@
+# Large binary DNG sample files (keep out of Git & Swarm worktrees)
+*.DNG
+*.dng
+
+# Exported image outputs
+exports/
+*.out.tif
+*.out.tiff
+*.out.png
+*.out.jpg
+*.out.jpeg
+
+# Julia artifacts & coverage
+Manifest.toml
+*.jl.cov
+*.jl.*.cov
+*.jl.mem
+
+# macOS / Editor
+.DS_Store
+.vscode/
+.idea/
