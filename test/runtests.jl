@@ -1,0 +1,724 @@
+using Test
+using DngExplorer
+using Base64
+using HTTP
+using JSON
+using JpegTurbo
+using LinearAlgebra
+using PNGFiles
+using TiffImages
+
+const REPO_DIR = normpath(joinpath(@__DIR__, ".."))
+const SAMPLE_DIR = get(ENV, "DNG_SAMPLE_DIR", REPO_DIR)
+
+const M240_PATH = joinpath(SAMPLE_DIR, "m240", "L1002699.DNG")
+const MEV1_PATH = joinpath(SAMPLE_DIR, "mev1", "L1000291.DNG")
+const Q3_PATH   = joinpath(SAMPLE_DIR, "q3",   "Q1002754.DNG")
+
+const ALL_SAMPLES = [
+    ("m240", "m240/L1002699.DNG", M240_PATH),
+    ("mev1", "mev1/L1000291.DNG", MEV1_PATH),
+    ("q3",   "q3/Q1002754.DNG",   Q3_PATH),
+]
+
+const VALID_SPAN_CATEGORIES = Set([
+    :header, :ifd, :tag_data, :xmp, :makernote,
+    :preview_data, :raw_data, :opcode, :padding,
+])
+
+function get_server_port(srv)::Int
+    try
+        p = Int(srv.bound_port)
+        p > 0 && return p
+    catch
+    end
+    try
+        return Int(HTTP.Sockets.getsockname(srv.listener.server)[2])
+    catch
+    end
+    error("Unable to determine bound port for HTTP.Server (fields: $(propertynames(srv)))")
+end
+
+function has_ifd_role(nodes::Vector{IfdNode}, target::Symbol)::Bool
+    for n in nodes
+        n.role == target && return true
+        has_ifd_role(n.children, target) && return true
+    end
+    return false
+end
+
+function verify_png_bytes(bytes::AbstractVector{UInt8})
+    @test length(bytes) > 24
+    @test bytes[1:8] == UInt8[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+end
+
+@testset "DngExplorer.jl Full Verification Suite" begin
+
+    for (name, _, path) in ALL_SAMPLES
+        @assert isfile(path) "Missing sample DNG ($name) at $path"
+    end
+
+    # Parse documents & calibrations once for reuse across testsets
+    docs = Dict(name => parse_dng(path) for (name, _, path) in ALL_SAMPLES)
+    calibs = Dict(name => extract_calibration(docs[name]) for (name, _, _) in ALL_SAMPLES)
+
+    # =========================================================================
+    # 1. Parser, Endianness, IFD Hierarchy, XMP & Opcodes
+    # =========================================================================
+    @testset "1. Parser & Endianness" begin
+        # --- Leica M (Typ 240): Big-Endian (MM), raw in SubIFD[0], BGGR ---
+        d_m240 = docs["m240"]
+        @test d_m240.endian == :big
+        @test d_m240.magic == 0x002a
+        @test d_m240.file_size == filesize(M240_PATH)
+        @test d_m240.raw_ifd_path == "IFD0/SubIFD[0]"
+        @test d_m240.xmp_xml !== nothing && occursin("xmpmeta", lowercase(d_m240.xmp_xml))
+        @test has_ifd_role(d_m240.ifds, :exif)
+        @test has_ifd_role(d_m240.ifds, :makernote)
+
+        raw_m240_ifd = find_ifd(d_m240, "IFD0/SubIFD[0]")
+        @test raw_m240_ifd !== nothing
+        @test raw_m240_ifd.role == :raw_cfa
+        @test Int(get_tag(raw_m240_ifd, 256).raw_value) == 5984
+        @test Int(get_tag(raw_m240_ifd, 257).raw_value) == 4000
+        @test Int(get_tag(raw_m240_ifd, 258).raw_value) == 16
+        @test calibs["m240"].cfa_string == "BGGR"
+        @test all(calibs["m240"].black_level .== 0.0)
+        @test calibs["m240"].white_level == 15000.0
+        @test calibs["m240"].dng_version == "1.3.0.0"
+
+        # Negative lookups
+        @test find_ifd(d_m240, "IFD0/DoesNotExist") === nothing
+        @test get_tag(raw_m240_ifd, 0xFFFF) === nothing
+
+        # --- Leica M EV1: Little-Endian (II), raw directly in IFD0, RGGB, 4 SubIFD previews ---
+        d_mev1 = docs["mev1"]
+        @test d_mev1.endian == :little
+        @test d_mev1.magic == 0x002a
+        @test d_mev1.file_size == filesize(MEV1_PATH)
+        @test d_mev1.raw_ifd_path == "IFD0"
+        @test d_mev1.xmp_xml !== nothing && !isempty(d_mev1.xmp_xml)
+        @test has_ifd_role(d_mev1.ifds, :exif)
+        @test has_ifd_role(d_mev1.ifds, :makernote)
+
+        raw_mev1_ifd = find_ifd(d_mev1, "IFD0")
+        @test raw_mev1_ifd !== nothing
+        @test raw_mev1_ifd.role == :raw_cfa
+        @test Int(get_tag(raw_mev1_ifd, 256).raw_value) == 9536
+        @test Int(get_tag(raw_mev1_ifd, 257).raw_value) == 6336
+        @test Int(get_tag(raw_mev1_ifd, 258).raw_value) == 16
+        @test calibs["mev1"].cfa_string == "RGGB"
+        @test all(calibs["mev1"].black_level .== 1023.0)
+        @test calibs["mev1"].white_level == 16383.0
+        @test calibs["mev1"].profile_name == "PROFILE M11"
+        @test calibs["mev1"].dng_version == "1.4.0.0"
+
+        # --- Leica Q3: Little-Endian (II), raw in SubIFD[0], 14-bit RGGB, 4-value BlackLevel, OpcodeList3 ---
+        d_q3 = docs["q3"]
+        @test d_q3.endian == :little
+        @test d_q3.magic == 0x002a
+        @test d_q3.file_size == filesize(Q3_PATH)
+        @test d_q3.raw_ifd_path == "IFD0/SubIFD[0]"
+        @test d_q3.xmp_xml !== nothing && !isempty(d_q3.xmp_xml)
+        @test has_ifd_role(d_q3.ifds, :exif)
+        @test has_ifd_role(d_q3.ifds, :makernote)
+
+        raw_q3_ifd = find_ifd(d_q3, "IFD0/SubIFD[0]")
+        @test raw_q3_ifd !== nothing
+        @test raw_q3_ifd.role == :raw_cfa
+        @test Int(get_tag(raw_q3_ifd, 256).raw_value) == 9536
+        @test Int(get_tag(raw_q3_ifd, 257).raw_value) == 6344
+        @test Int(get_tag(raw_q3_ifd, 258).raw_value) == 14
+        @test calibs["q3"].bits_per_sample == 14
+        @test calibs["q3"].cfa_string == "RGGB"
+        @test size(calibs["q3"].black_level) == (2, 2)
+        bl_tag = get_tag(raw_q3_ifd, 50714) # BlackLevel
+        @test bl_tag !== nothing && bl_tag.count == 4
+        @test all(calibs["q3"].black_level .> 0.0)
+        @test calibs["q3"].white_level == 16383.0
+        @test calibs["q3"].dng_version == "1.4.0.0"
+
+        # OpcodeList3 decoded on Q3
+        @test haskey(d_q3.opcodes, "OpcodeList3")
+        ops3 = d_q3.opcodes["OpcodeList3"]
+        @test length(ops3) >= 1
+        op0 = ops3[1]
+        @test Int(op0["id"]) == 1
+        @test op0["name"] == "WarpRectilinear"
+        @test haskey(op0, "params") && !isempty(op0["params"])
+    end
+
+    # =========================================================================
+    # 2. Byte-Span 100% Coverage & Hex Slice Inspector
+    # =========================================================================
+    @testset "2. Byte-Span Coverage & read_hex_slice" begin
+        for (name, _, path) in ALL_SAMPLES
+            doc = docs[name]
+            spans = doc.spans
+            @test !isempty(spans)
+            @test spans[1].offset == 0
+            @test spans[1].category == :header
+            @test spans[1].length == 8
+
+            expected_offset = Int64(0)
+            total_len = Int64(0)
+            for s in spans
+                @test s.length > 0
+                @test s.offset == expected_offset
+                @test s.category in VALID_SPAN_CATEGORIES
+                expected_offset += s.length
+                total_len += s.length
+            end
+            @test expected_offset == doc.file_size
+            @test total_len == doc.file_size
+            @test any(s -> s.category == :raw_data, spans)
+            @test any(s -> s.category == :preview_data, spans)
+
+            # Hex slice sanity
+            h0 = read_hex_slice(path, 0, 32)
+            @test h0.offset == 0
+            @test h0.length == 32
+            @test h0.file_size == doc.file_size
+            @test length(h0.bytes) == 32
+            @test length(h0.hex_lines) == 2
+            @test haskey(h0.hex_lines[1], "offset")
+            @test haskey(h0.hex_lines[1], "hex")
+            @test haskey(h0.hex_lines[1], "ascii")
+
+            if doc.endian == :big
+                @test h0.bytes[1:4] == UInt8[0x4d, 0x4d, 0x00, 0x2a]
+            else
+                @test h0.bytes[1:4] == UInt8[0x49, 0x49, 0x2a, 0x00]
+            end
+
+            # Boundary clamping
+            h_neg = read_hex_slice(path, -100, 16)
+            @test h_neg.offset == 0
+            @test h_neg.length == 16
+
+            h_big = read_hex_slice(path, 0, 100_000)
+            @test h_big.length == 65536
+            @test length(h_big.bytes) == 65536
+
+            h_eof = read_hex_slice(path, doc.file_size - 10, 64)
+            @test h_eof.offset == doc.file_size - 10
+            @test h_eof.length == 10
+            @test length(h_eof.bytes) == 10
+
+            h_past = read_hex_slice(path, doc.file_size + 50, 32)
+            @test h_past.offset == doc.file_size
+            @test h_past.length == 0
+            @test isempty(h_past.bytes)
+        end
+    end
+
+    # =========================================================================
+    # 3. Embedded Previews Extraction & JpegTurbo Verification
+    # =========================================================================
+    @testset "3. Embedded Previews" begin
+        expected_counts = Dict("m240" => 1, "mev1" => 4, "q3" => 3)
+
+        for (name, _, _) in ALL_SAMPLES
+            previews = extract_previews(docs[name])
+            @test length(previews) == expected_counts[name]
+
+            for p in previews
+                @test p.is_jpeg
+                @test p.width > 0 && p.height > 0
+                @test length(p.bytes) > 100
+                # Exact JPEG SOI & EOI markers
+                @test p.bytes[1] == 0xff && p.bytes[2] == 0xd8
+                @test p.bytes[end - 1] == 0xff && p.bytes[end] == 0xd9
+
+                # Decodes cleanly via JpegTurbo with matching dimensions
+                decoded = JpegTurbo.jpeg_decode(p.bytes)
+                @test size(decoded, 1) == p.height
+                @test size(decoded, 2) == p.width
+            end
+
+            if name == "mev1"
+                # Confirm ~19 MB total embedded previews across the 4 SubIFDs
+                total_prev_bytes = sum(p.byte_length for p in previews)
+                @test total_prev_bytes > 15_000_000
+                @test total_prev_bytes < 25_000_000
+                dims = Set((p.width, p.height) for p in previews)
+                @test (160, 120) in dims
+                @test (9504, 6320) in dims
+                @test (2112, 1408) in dims
+                @test (720, 480) in dims
+            elseif name == "q3"
+                dims = Set((p.width, p.height) for p in previews)
+                @test (720, 480) in dims
+                @test (1620, 1080) in dims
+                @test (9520, 6336) in dims
+            elseif name == "m240"
+                @test previews[1].width == 160 && previews[1].height == 120
+            end
+        end
+    end
+
+    # =========================================================================
+    # 4. Color Calibration Engine (DNG Spec Ch. 6)
+    # =========================================================================
+    @testset "4. Color Calibration" begin
+        ones3 = [1.0, 1.0, 1.0]
+        for (name, _, _) in ALL_SAMPLES
+            c = calibs[name]
+            @test size(c.camera_to_xyz_d50) == (3, 3)
+            @test size(c.camera_to_srgb) == (3, 3)
+            @test size(c.camera_to_p3) == (3, 3)
+            @test all(isfinite, c.camera_to_xyz_d50)
+            @test all(isfinite, c.camera_to_srgb)
+            @test all(isfinite, c.camera_to_p3)
+
+            # Neutral white preservation: M * [1,1,1] ≈ [1,1,1]
+            @test isapprox(c.camera_to_srgb * ones3, ones3; atol=1e-4)
+            @test isapprox(c.camera_to_p3 * ones3, ones3; atol=1e-4)
+
+            # Valid AsShotNeutral, WB gains, and CCT
+            @test all(x -> isfinite(x) && x > 0.0, c.as_shot_neutral)
+            @test all(x -> isfinite(x) && x > 0.0, c.wb_gains)
+            @test isapprox(c.wb_gains[2], 1.0; atol=1e-4)
+            @test isfinite(c.estimated_cct) && 1500.0 <= c.estimated_cct <= 25000.0
+            @test isfinite(c.estimated_tint)
+            @test 0.0 <= c.interp_weight <= 1.0
+
+            # Interpolate helper sanity across CCTs
+            if isdefined(DngExplorer, :interpolate_color_matrix)
+                m_warm = DngExplorer.interpolate_color_matrix(c; cct=2856.0)
+                m_cool = DngExplorer.interpolate_color_matrix(c; cct=6504.0)
+                @test size(m_warm) == (3, 3) && all(isfinite, m_warm)
+                @test size(m_cool) == (3, 3) && all(isfinite, m_cool)
+            end
+        end
+    end
+
+    # =========================================================================
+    # 5. Raw Decoder (LibRaw_jll) & Sensor Analysis
+    # =========================================================================
+    @testset "5. Raw Decoder & Analysis" begin
+        clear_raw_cache!()
+
+        expected_raw = Dict(
+            "m240" => (5984, 4000, "BGGR"),
+            "mev1" => (9536, 6336, "RGGB"),
+            "q3"   => (9536, 6344, "RGGB"),
+        )
+
+        for (name, _, path) in ALL_SAMPLES
+            exp_w, exp_h, exp_cfa = expected_raw[name]
+            raw = decode_raw(path)
+            @test raw.width == exp_w
+            @test raw.height == exp_h
+            @test size(raw.raw) == (exp_h, exp_w)
+            @test raw.cfa_string == exp_cfa
+            @test raw.decode_ms > 0.0
+
+            # Cache hit verification
+            raw_cached = decode_raw(path; use_cache=true)
+            @test raw_cached === raw
+
+            calib = calibs[name]
+            analysis = analyze_raw(raw, calib; bins=256)
+            @test analysis.width == exp_w
+            @test analysis.height == exp_h
+            @test analysis.total_pixels == exp_w * exp_h
+            @test analysis.cfa_string == exp_cfa
+            @test length(analysis.channels) == 4
+            @test [ch.name for ch in analysis.channels] == ["R", "G1", "G2", "B"]
+
+            # Channel stats consistency & DN range
+            @test sum(ch.count for ch in analysis.channels) == exp_w * exp_h
+            max_possible_dn = (1 << min(calib.bits_per_sample, 16)) - 1
+            for ch in analysis.channels
+                @test ch.count == div(exp_w * exp_h, 4)
+                @test 0 <= ch.min_val <= ch.max_val <= max_possible_dn
+                @test ch.max_val > Int(round(ch.black_level))
+                @test ch.p1 <= ch.p50 <= ch.p99
+                @test isfinite(ch.mean_val) && isfinite(ch.std_val) && ch.std_val >= 0.0
+                @test 0.0 <= ch.below_black_pct <= 100.0
+                @test 0.0 <= ch.clipped_pct <= 100.0
+            end
+            if name == "m240"
+                # Leica M240 has saturated pixels (15883) exceeding DNG WhiteLevel (15000)
+                @test any(ch -> ch.clipped_count > 0, analysis.channels)
+            elseif name == "mev1"
+                # Leica M EV1 has read noise (min 1004) below BlackLevel (1023)
+                @test any(ch -> ch.below_black_count > 0, analysis.channels)
+            end
+
+            # Histogram sum == width * height and log10(1 + c) consistency
+            @test length(analysis.hist_edges) == 257
+            total_hist = sum(sum(analysis.hist_linear[k]) for k in ("R", "G1", "G2", "B"))
+            @test total_hist == exp_w * exp_h
+            for k in ("R", "G1", "G2", "B")
+                @test length(analysis.hist_linear[k]) == 256
+                @test length(analysis.hist_log[k]) == 256
+                @test isapprox(analysis.hist_log[k], log10.(1.0 .+ analysis.hist_linear[k]); atol=1e-9)
+            end
+
+            # Pixel probe: Bayer phase labels, 5x5 neighborhood, and clamping
+            p00 = probe_pixel(raw, calib, 0, 0)
+            p10 = probe_pixel(raw, calib, 1, 0)
+            p01 = probe_pixel(raw, calib, 0, 1)
+            p11 = probe_pixel(raw, calib, 1, 1)
+            if exp_cfa == "BGGR"
+                @test p00.cfa_label == "B"
+                @test p10.cfa_label == "G2"
+                @test p01.cfa_label == "G1"
+                @test p11.cfa_label == "R"
+            else # RGGB
+                @test p00.cfa_label == "R"
+                @test p10.cfa_label == "G1"
+                @test p01.cfa_label == "G2"
+                @test p11.cfa_label == "B"
+            end
+
+            pmid = probe_pixel(raw, calib, div(exp_w, 2), div(exp_h, 2))
+            @test size(pmid.neighborhood_5x5) == (5, 5)
+            @test size(pmid.neighborhood_cfa) == (5, 5)
+            @test pmid.neighborhood_5x5[3, 3] == pmid.raw_dn
+            @test pmid.neighborhood_cfa[3, 3] == pmid.cfa_label
+            @test isfinite(pmid.normalized)
+
+            p_clamp_lo = probe_pixel(raw, calib, -10, -20)
+            @test p_clamp_lo.x == 0 && p_clamp_lo.y == 0
+            p_clamp_hi = probe_pixel(raw, calib, exp_w + 50, exp_h + 50)
+            @test p_clamp_hi.x == exp_w - 1 && p_clamp_hi.y == exp_h - 1
+        end
+
+        # render_raw_view: all 6 modes, all 3 stretches, overview + zoomed-in nearest-neighbor crop
+        raw_m240 = decode_raw(M240_PATH)
+        calib_m240 = calibs["m240"]
+        for mode in (:bayer_color, :raw_gray, :channel_r, :channel_g1, :channel_g2, :channel_b)
+            img = render_raw_view(raw_m240, calib_m240; mode=mode, out_w=256, stretch=:auto)
+            @test img isa Array{UInt8, 3}
+            @test size(img, 3) == 3
+            @test size(img, 2) > 0 && size(img, 1) > 0
+            @test any(>(0x00), img)
+        end
+        for stretch in (:auto, :linear, :gamma)
+            img = render_raw_view(raw_m240, calib_m240; mode=:bayer_color, out_w=256, stretch=stretch)
+            @test img isa Array{UInt8, 3} && size(img, 3) == 3
+        end
+        # High-zoom crop (>= 8x magnification)
+        zoom_img = render_raw_view(raw_m240, calib_m240; mode=:bayer_color, x=500, y=500, w=32, h=24, out_w=256, stretch=:auto)
+        @test size(zoom_img, 2) == 256
+        @test size(zoom_img, 1) == 192
+        @test size(zoom_img, 3) == 3
+    end
+
+    # =========================================================================
+    # 6. Conversion Pipeline, LibRaw Reference & Export
+    # =========================================================================
+    @testset "6. Conversion Pipeline & Export" begin
+        raw_m240 = decode_raw(M240_PATH)
+        calib_m240 = calibs["m240"]
+
+        # All 5 pipeline stages
+        for st in (:raw_norm, :white_balance, :demosaic, :color_matrix, :final)
+            params = PipelineParams(stage=st, demosaic=:malvar, preview_max_dim=512)
+            res = run_pipeline(raw_m240, calib_m240, params)
+            @test res.stage == st
+            @test res.image isa Array{Float32, 3}
+            @test size(res.image) == (res.height, res.width, 3)
+            @test max(res.width, res.height) <= 512
+            @test all(isfinite, res.image)
+            @test minimum(res.image) >= 0.0f0
+            @test maximum(res.image) <= 1.0f0
+            @test !isempty(res.timings_ms)
+            @test res.total_ms >= 0.0
+            @test length(res.hist_r) == 256 && sum(res.hist_r) == res.width * res.height
+            @test length(res.hist_g) == 256 && sum(res.hist_g) == res.width * res.height
+            @test length(res.hist_b) == 256 && sum(res.hist_b) == res.width * res.height
+        end
+
+        # All 3 demosaic algorithms on m240 (BGGR) and q3 (RGGB)
+        raw_q3 = decode_raw(Q3_PATH)
+        calib_q3 = calibs["q3"]
+        for dm in (:half, :bilinear, :malvar)
+            r1 = run_pipeline(raw_m240, calib_m240, PipelineParams(stage=:final, demosaic=dm, preview_max_dim=400))
+            r2 = run_pipeline(raw_q3, calib_q3, PipelineParams(stage=:final, demosaic=dm, preview_max_dim=400))
+            @test r1.demosaic == dm && all(isfinite, r1.image) && any(>(0.01f0), r1.image)
+            @test r2.demosaic == dm && all(isfinite, r2.image) && any(>(0.01f0), r2.image)
+        end
+
+        # Color spaces, tone curves, WB modes
+        for cs in (:srgb, :display_p3, :camera_raw)
+            r = run_pipeline(raw_m240, calib_m240, PipelineParams(color_space=cs, preview_max_dim=320))
+            @test all(isfinite, r.image)
+        end
+        for tc in (:srgb, :linear, :filmic, :profile)
+            r = run_pipeline(raw_q3, calib_q3, PipelineParams(tone_curve=tc, preview_max_dim=320))
+            @test all(isfinite, r.image)
+        end
+        for wb in (:as_shot, :none, :custom)
+            r = run_pipeline(raw_m240, calib_m240, PipelineParams(wb_mode=wb, wb_gains=(1.5f0, 1.0f0, 1.3f0), preview_max_dim=320))
+            @test all(isfinite, r.image)
+        end
+
+        # LibRaw reference render (8-bit and 16-bit) & convert_dng(:libraw)
+        ref8 = render_libraw_reference(M240_PATH; output_bps=8)
+        @test ref8 isa Array{UInt8, 3}
+        @test size(ref8, 3) == 3
+        @test size(ref8, 1) > 3000 && size(ref8, 2) > 5000
+
+        ref16 = render_libraw_reference(M240_PATH; output_bps=16)
+        @test ref16 isa Array{UInt16, 3}
+        @test size(ref16) == size(ref8)
+
+        res_lr = convert_dng(M240_PATH; params=PipelineParams(preview_max_dim=400), engine=:libraw, output_bps=8)
+        @test res_lr.image isa Array{Float32, 3}
+        @test size(res_lr.image, 3) == 3
+        @test all(isfinite, res_lr.image)
+
+        # encode_png_bytes for both Float32 and UInt8
+        res_small = run_pipeline(raw_m240, calib_m240, PipelineParams(preview_max_dim=320))
+        png_f32 = encode_png_bytes(res_small.image)
+        verify_png_bytes(png_f32)
+        u8_img = round.(UInt8, clamp.(res_small.image, 0.0f0, 1.0f0) .* 255.0f0)
+        png_u8 = encode_png_bytes(u8_img)
+        verify_png_bytes(png_u8)
+
+        # File exports (PNG 8-bit, PNG 16-bit, TIFF 16-bit, JPEG) inside a temporary directory
+        mktempdir() do tmpdir
+            p_png8 = joinpath(tmpdir, "out8.png")
+            out8 = export_image(res_small.image, p_png8; format=:png, bit_depth=8)
+            @test isfile(out8) && filesize(out8) > 100
+            verify_png_bytes(read(out8))
+            loaded_png8 = PNGFiles.load(out8)
+            @test size(loaded_png8) == (res_small.height, res_small.width)
+
+            p_png16 = joinpath(tmpdir, "out16.png")
+            out16 = export_image(res_small.image, p_png16; format=:png, bit_depth=16)
+            @test isfile(out16) && filesize(out16) > 100
+            verify_png_bytes(read(out16))
+            loaded_png16 = PNGFiles.load(out16)
+            @test size(loaded_png16) == (res_small.height, res_small.width)
+
+            p_tiff = joinpath(tmpdir, "out16.tiff")
+            out_tiff = export_image(res_small.image, p_tiff; format=:tiff, bit_depth=16)
+            @test isfile(out_tiff) && filesize(out_tiff) > 100
+            loaded_tiff = TiffImages.load(out_tiff)
+            @test size(loaded_tiff) == (res_small.height, res_small.width)
+
+            p_jpg = joinpath(tmpdir, "out.jpg")
+            out_jpg = export_image(res_small.image, p_jpg; format=:jpeg, jpeg_quality=90)
+            @test isfile(out_jpg) && filesize(out_jpg) > 100
+            jpg_bytes = read(out_jpg)
+            @test jpg_bytes[1:2] == UInt8[0xff, 0xd8]
+            loaded_jpg = JpegTurbo.jpeg_decode(jpg_bytes)
+            @test size(loaded_jpg, 1) == res_small.height && size(loaded_jpg, 2) == res_small.width
+        end
+    end
+
+    # =========================================================================
+    # 7. Live HTTP API & Static Server Tests
+    # =========================================================================
+    @testset "7. Live HTTP API" begin
+        srv = DngExplorer.serve(; dir=SAMPLE_DIR, host="127.0.0.1", port=0, async=true)
+        try
+            port = get_server_port(srv)
+            base = "http://127.0.0.1:$(port)"
+
+            # Static UI root & assets
+            r_root = HTTP.get("$base/"; status_exception=false)
+            @test r_root.status == 200
+            @test occursin("text/html", HTTP.header(r_root, "Content-Type"))
+            @test occursin("DngExplorer", String(r_root.body))
+
+            r_css = HTTP.get("$base/styles.css"; status_exception=false)
+            @test r_css.status == 200
+            @test occursin("text/css", HTTP.header(r_css, "Content-Type"))
+
+            r_js = HTTP.get("$base/js/app.js"; status_exception=false)
+            @test r_js.status == 200
+            @test occursin("javascript", HTTP.header(r_js, "Content-Type"))
+
+            # Path traversal protection
+            for bad_path in ("/../Project.toml", "/%2e%2e/Project.toml", "/js/../../Project.toml", "/..%2fProject.toml")
+                r_bad = HTTP.get("$base$bad_path"; status_exception=false)
+                @test r_bad.status in (400, 403, 404)
+            end
+
+            # GET /api/files
+            r_files = HTTP.get("$base/api/files"; status_exception=false)
+            @test r_files.status == 200
+            j_files = JSON.parse(String(r_files.body))
+            @test haskey(j_files, "root_dir") && haskey(j_files, "files")
+            rel_paths = Set(f["rel_path"] for f in j_files["files"])
+            @test "m240/L1002699.DNG" in rel_paths
+            @test "mev1/L1000291.DNG" in rel_paths
+            @test "q3/Q1002754.DNG" in rel_paths
+
+            # GET /api/dng/structure on all 3 files
+            for (name, rel, _) in ALL_SAMPLES
+                r_st = HTTP.get("$base/api/dng/structure?file=$(HTTP.URIs.escapeuri(rel))"; status_exception=false)
+                @test r_st.status == 200
+                js = JSON.parse(String(r_st.body))
+                @test js["file_size"] == docs[name].file_size
+                @test js["endian"] == String(docs[name].endian)
+                @test js["raw_ifd_path"] == docs[name].raw_ifd_path
+                @test !isempty(js["spans"])
+                @test !isempty(js["ifds"])
+                @test haskey(js["summary"], "byte_breakdown")
+                if name == "q3"
+                    @test length(js["opcodes"]["OpcodeList3"]) >= 1
+                end
+            end
+
+            # GET /api/dng/hex
+            r_hex = HTTP.get("$base/api/dng/hex?file=m240/L1002699.DNG&offset=0&length=64"; status_exception=false)
+            @test r_hex.status == 200
+            j_hex = JSON.parse(String(r_hex.body))
+            @test j_hex["offset"] == 0
+            @test j_hex["length"] == 64
+            @test length(j_hex["lines"]) == 4
+            @test startswith(lowercase(j_hex["lines"][1]["hex"]), "4d 4d 00 2a")
+
+            # GET /api/dng/previews & /api/dng/preview-image
+            r_prev = HTTP.get("$base/api/dng/previews?file=mev1/L1000291.DNG"; status_exception=false)
+            @test r_prev.status == 200
+            j_prev = JSON.parse(String(r_prev.body))
+            @test length(j_prev["previews"]) == 4
+            first_url = j_prev["previews"][1]["image_url"]
+            r_pimg = HTTP.get("$base$first_url"; status_exception=false)
+            @test r_pimg.status == 200
+            @test occursin("image/jpeg", HTTP.header(r_pimg, "Content-Type"))
+            @test r_pimg.body[1:2] == UInt8[0xff, 0xd8]
+            @test r_pimg.body[end - 1:end] == UInt8[0xff, 0xd9]
+
+            # GET /api/dng/calibration
+            r_cal = HTTP.get("$base/api/dng/calibration?file=q3/Q1002754.DNG"; status_exception=false)
+            @test r_cal.status == 200
+            j_cal = JSON.parse(String(r_cal.body))
+            @test j_cal["cfa_string"] == "RGGB"
+            @test j_cal["bits_per_sample"] == 14
+            @test length(j_cal["camera_to_srgb"]) == 3
+            @test length(j_cal["opcodes"]["OpcodeList3"]) >= 1
+
+            # GET /api/dng/raw/stats
+            r_stats = HTTP.get("$base/api/dng/raw/stats?file=m240/L1002699.DNG"; status_exception=false)
+            @test r_stats.status == 200
+            j_stats = JSON.parse(String(r_stats.body))
+            @test j_stats["width"] == 5984 && j_stats["height"] == 4000
+            @test j_stats["cfa_string"] == "BGGR"
+            @test length(j_stats["channels"]) == 4
+            api_hist_sum = sum(sum(j_stats["hist_linear"][k]) for k in ("R", "G1", "G2", "B"))
+            @test api_hist_sum == 5984 * 4000
+
+            # GET /api/dng/raw/view
+            r_view = HTTP.get("$base/api/dng/raw/view?file=m240/L1002699.DNG&mode=bayer_color&out_w=256&stretch=auto"; status_exception=false)
+            @test r_view.status == 200
+            @test occursin("image/png", HTTP.header(r_view, "Content-Type"))
+            @test parse(Int, HTTP.header(r_view, "X-Sensor-Width")) == 5984
+            @test parse(Int, HTTP.header(r_view, "X-Sensor-Height")) == 4000
+            @test parse(Int, HTTP.header(r_view, "X-Image-Width")) > 0
+            @test parse(Int, HTTP.header(r_view, "X-Image-Height")) > 0
+            verify_png_bytes(r_view.body)
+
+            # GET /api/dng/raw/probe
+            r_probe = HTTP.get("$base/api/dng/raw/probe?file=m240/L1002699.DNG&x=100&y=100"; status_exception=false)
+            @test r_probe.status == 200
+            j_probe = JSON.parse(String(r_probe.body))
+            @test j_probe["x"] == 100 && j_probe["y"] == 100
+            @test j_probe["cfa_label"] == "B"
+            @test length(j_probe["neighborhood_5x5"]) == 5
+            @test length(j_probe["neighborhood_5x5"][1]) == 5
+
+            # POST /api/dng/pipeline/render (both julia and libraw engines)
+            for eng in ("julia", "libraw")
+                payload = JSON.json(Dict(
+                    "file" => "m240/L1002699.DNG",
+                    "engine" => eng,
+                    "stage" => "final",
+                    "demosaic" => "malvar",
+                    "wb_mode" => "as_shot",
+                    "exposure_ev" => 0.0,
+                    "color_space" => "srgb",
+                    "tone_curve" => "srgb",
+                    "preview_max_dim" => 400,
+                ))
+                r_pipe = HTTP.post(
+                    "$base/api/dng/pipeline/render",
+                    ["Content-Type" => "application/json"],
+                    payload;
+                    status_exception=false,
+                )
+                @test r_pipe.status == 200
+                j_pipe = JSON.parse(String(r_pipe.body))
+                @test j_pipe["engine"] == eng
+                @test j_pipe["width"] > 0 && j_pipe["height"] > 0
+                @test startswith(j_pipe["image_data_url"], "data:image/png;base64,")
+                b64_part = split(j_pipe["image_data_url"], ","; limit=2)[2]
+                verify_png_bytes(base64decode(b64_part))
+                @test length(j_pipe["histogram"]["r"]) == 256
+                @test !isempty(j_pipe["timings"])
+            end
+
+            # POST /api/dng/export to temporary directory
+            mktempdir() do tmpdir
+                out_file = joinpath(tmpdir, "api_export_test.png")
+                payload = JSON.json(Dict(
+                    "file" => "m240/L1002699.DNG",
+                    "engine" => "julia",
+                    "format" => "png",
+                    "bit_depth" => 8,
+                    "demosaic" => "half",
+                    "out_path" => out_file,
+                ))
+                r_exp = HTTP.post(
+                    "$base/api/dng/export",
+                    ["Content-Type" => "application/json"],
+                    payload;
+                    status_exception=false,
+                )
+                @test r_exp.status == 200
+                j_exp = JSON.parse(String(r_exp.body))
+                @test j_exp["out_path"] == abspath(out_file)
+                @test isfile(out_file) && filesize(out_file) == j_exp["file_size"]
+                @test j_exp["file_size"] > 1000
+                verify_png_bytes(read(out_file))
+            end
+
+            # Error handling: 400 & 404 JSON error responses
+            r_missing = HTTP.get("$base/api/dng/structure"; status_exception=false)
+            @test r_missing.status == 400
+            @test haskey(JSON.parse(String(r_missing.body)), "error")
+
+            r_notfound = HTTP.get("$base/api/dng/structure?file=nonexistent/nope.DNG"; status_exception=false)
+            @test r_notfound.status == 404
+            @test haskey(JSON.parse(String(r_notfound.body)), "error")
+
+            r_nondng = HTTP.get("$base/api/dng/structure?file=Project.toml"; status_exception=false)
+            @test r_nondng.status == 400
+            @test haskey(JSON.parse(String(r_nondng.body)), "error")
+
+            r_badmode = HTTP.get("$base/api/dng/raw/view?file=m240/L1002699.DNG&mode=bogus_mode"; status_exception=false)
+            @test r_badmode.status == 400
+            @test haskey(JSON.parse(String(r_badmode.body)), "error")
+
+            r_badjson = HTTP.post("$base/api/dng/pipeline/render", ["Content-Type" => "application/json"], "{bad json"; status_exception=false)
+            @test r_badjson.status == 400
+            @test haskey(JSON.parse(String(r_badjson.body)), "error")
+
+            r_unknown_api = HTTP.get("$base/api/does_not_exist"; status_exception=false)
+            @test r_unknown_api.status == 404
+            @test haskey(JSON.parse(String(r_unknown_api.body)), "error")
+
+            # POST /api/open valid DNG
+            r_open_ok = HTTP.post("$base/api/open", ["Content-Type" => "application/json"], JSON.json(Dict("path" => M240_PATH)); status_exception=false)
+            @test r_open_ok.status == 200
+            j_open_ok = JSON.parse(String(r_open_ok.body))
+            @test j_open_ok["name"] == "L1002699.DNG"
+            @test j_open_ok["size"] == filesize(M240_PATH)
+
+            r_open_404 = HTTP.post("$base/api/open", ["Content-Type" => "application/json"], JSON.json(Dict("path" => "/tmp/definitely_missing_12345.DNG")); status_exception=false)
+            @test r_open_404.status == 404
+            @test haskey(JSON.parse(String(r_open_404.body)), "error")
+        finally
+            close(srv)
+        end
+    end
+
+end
