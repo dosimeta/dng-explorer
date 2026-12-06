@@ -36,8 +36,8 @@ Commands:
 
 Examples:
   julia --project=. bin/dng-explorer.jl serve --port 8080 --dir .
-  julia --project=. bin/dng-explorer.jl inspect m240/L1002699.DNG
-  julia --project=. bin/dng-explorer.jl convert q3/Q1002754.DNG -o out.png --demosaic malvar --ev 0.3
+  julia --project=. bin/dng-explorer.jl inspect sample-images/m240/L1002699.DNG
+  julia --project=. bin/dng-explorer.jl convert sample-images/q3/Q1002754.DNG -o out.png --demosaic malvar --ev 0.3
 """
 
 function _fmt_bytes(n::Integer)

@@ -9,7 +9,7 @@ using PNGFiles
 using TiffImages
 
 const REPO_DIR = normpath(joinpath(@__DIR__, ".."))
-const SAMPLE_DIR = get(ENV, "DNG_SAMPLE_DIR", REPO_DIR)
+const SAMPLE_DIR = get(ENV, "DNG_SAMPLE_DIR", joinpath(REPO_DIR, "sample-images"))
 
 const M240_PATH = joinpath(SAMPLE_DIR, "m240", "L1002699.DNG")
 const MEV1_PATH = joinpath(SAMPLE_DIR, "mev1", "L1000291.DNG")
@@ -698,7 +698,7 @@ end
             @test r_notfound.status == 404
             @test haskey(JSON.parse(String(r_notfound.body)), "error")
 
-            r_nondng = HTTP.get("$base/api/dng/structure?file=Project.toml"; status_exception=false)
+            r_nondng = HTTP.get("$base/api/dng/structure?file=$(HTTP.URIs.escapeuri(joinpath(REPO_DIR, "Project.toml")))"; status_exception=false)
             @test r_nondng.status == 400
             @test haskey(JSON.parse(String(r_nondng.body)), "error")
 
