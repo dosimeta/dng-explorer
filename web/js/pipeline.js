@@ -30,9 +30,15 @@ const pipeState = {
   zoom: 0, // 0 = Fit, 1 = 1:1, 2 = 200%, 4 = 400%
   fullWidth: 0,
   fullHeight: 0,
-  centerX: 0,
-  centerY: 0,
-  activeRoi: null, // { x, y, w, h } when zoom > 0
+  centerX: null,
+  centerY: null,
+  activeRoi: null, // { x, y, w, h } target/requested ROI when zoom > 0
+  renderedRoi: null, // { x, y, w, h } ROI of the pixels currently displayed on screen
+  renderedZoom: 0, // zoom level of the pixels currently displayed on screen
+  pendingPanX: 0, // current CSS translateX (px) applied relative to renderedRoi
+  pendingPanY: 0, // current CSS translateY (px) applied relative to renderedRoi
+  isPanning: false, // true while user holds mouse button down during pan drag
+  panAdjustHandler: null, // rebases an active pan drag if an in-flight render lands mid-drag
   fitDataUrl: null, // cached Fit preview for minimap
 
   // Compare & Difference state
@@ -40,6 +46,8 @@ const pipeState = {
   viewMode: "split",   // "split" | "diff"
   diffGain: 5,
   splitPct: 50,
+  lastPrimaryImg: null, // detached, decoded HTMLImageElement for current render
+  lastSecondaryImg: null, // detached, decoded HTMLImageElement for current render
 
   // Embedded JPEG full-res oriented canvas cache
   embeddedCanvasKey: null,
@@ -125,6 +133,26 @@ function updateCompareVisibility() {
   updateSplitPosition(pipeState.splitPct);
 }
 
+function clearPendingPan() {
+  pipeState.pendingPanX = 0;
+  pipeState.pendingPanY = 0;
+  const inner = document.getElementById("pipe-compare-inner");
+  if (inner) {
+    inner.style.transform = "";
+  }
+}
+
+function computePanBounds(roi, zoom) {
+  if (!roi || zoom <= 0 || !pipeState.fullWidth || !pipeState.fullHeight) {
+    return { minX: 0, maxX: 0, minY: 0, maxY: 0 };
+  }
+  const maxX = Math.max(0, roi.x * zoom);
+  const minX = -Math.max(0, (pipeState.fullWidth - (roi.x + roi.w)) * zoom);
+  const maxY = Math.max(0, roi.y * zoom);
+  const minY = -Math.max(0, (pipeState.fullHeight - (roi.y + roi.h)) * zoom);
+  return { minX, maxX, minY, maxY };
+}
+
 function updateZoomUI() {
   document.querySelectorAll("#pipe-zoom-control .seg-btn").forEach((btn) => {
     btn.classList.toggle("active", Number(btn.dataset.zoom) === pipeState.zoom);
@@ -134,15 +162,18 @@ function updateZoomUI() {
   const minimap = document.getElementById("pipe-minimap");
   const hud = document.getElementById("pipe-stage-hud");
   const zoomed = pipeState.zoom > 0;
+  const renderedZoomed = pipeState.renderedZoom > 0;
 
-  inner.classList.toggle("zoomed", zoomed);
-  inner.classList.toggle("pixelated", pipeState.zoom >= 2);
+  inner.classList.toggle("zoomed", renderedZoomed);
+  inner.classList.toggle("pixelated", pipeState.renderedZoom >= 2);
   minimap.classList.toggle("hidden", !zoomed || !pipeState.fitDataUrl);
 
   if (!zoomed) {
-    inner.style.width = "";
-    inner.style.height = "";
-    inner.style.transform = "";
+    if (!renderedZoomed) {
+      inner.style.width = "";
+      inner.style.height = "";
+      inner.style.transform = "";
+    }
     hud.textContent = "Fit · Click image to inspect 200% detail";
   } else if (pipeState.activeRoi) {
     const r = pipeState.activeRoi;
@@ -151,7 +182,7 @@ function updateZoomUI() {
   }
 }
 
-function updateMinimap() {
+function updateMinimap(roiOverride = null) {
   const minimap = document.getElementById("pipe-minimap");
   const img = document.getElementById("pipe-minimap-img");
   const box = document.getElementById("pipe-minimap-box");
@@ -161,17 +192,17 @@ function updateMinimap() {
     img.src = pipeState.fitDataUrl;
   }
 
-  if (pipeState.zoom <= 0 || !pipeState.activeRoi || !pipeState.fullWidth || !pipeState.fullHeight || !pipeState.fitDataUrl) {
+  const r = roiOverride || pipeState.activeRoi;
+  if (pipeState.zoom <= 0 || !r || !pipeState.fullWidth || !pipeState.fullHeight || !pipeState.fitDataUrl) {
     minimap.classList.add("hidden");
     return;
   }
 
   minimap.classList.remove("hidden");
-  const r = pipeState.activeRoi;
-  const leftPct = (r.x / pipeState.fullWidth) * 100;
-  const topPct = (r.y / pipeState.fullHeight) * 100;
-  const widthPct = Math.max(4, (r.w / pipeState.fullWidth) * 100);
-  const heightPct = Math.max(4, (r.h / pipeState.fullHeight) * 100);
+  const widthPct = Math.max(4, Math.min(100, (r.w / pipeState.fullWidth) * 100));
+  const heightPct = Math.max(4, Math.min(100, (r.h / pipeState.fullHeight) * 100));
+  const leftPct = Math.max(0, Math.min(100 - widthPct, (r.x / pipeState.fullWidth) * 100));
+  const topPct = Math.max(0, Math.min(100 - heightPct, (r.y / pipeState.fullHeight) * 100));
 
   box.style.left = `${leftPct.toFixed(2)}%`;
   box.style.top = `${topPct.toFixed(2)}%`;
@@ -188,11 +219,11 @@ function computeTargetRoi() {
   const stageW = Math.max(360, Math.floor((rect.width || 840) - 4));
   const stageH = Math.max(360, Math.floor((rect.height || 536) - 4));
 
-  const roiW = Math.min(pipeState.fullWidth, Math.max(64, Math.round(stageW / pipeState.zoom)));
-  const roiH = Math.min(pipeState.fullHeight, Math.max(64, Math.round(stageH / pipeState.zoom)));
+  const roiW = Math.min(pipeState.fullWidth, 2048, Math.max(64, Math.round(stageW / pipeState.zoom)));
+  const roiH = Math.min(pipeState.fullHeight, 2048, Math.max(64, Math.round(stageH / pipeState.zoom)));
 
-  const cx = pipeState.centerX > 0 ? pipeState.centerX : pipeState.fullWidth / 2;
-  const cy = pipeState.centerY > 0 ? pipeState.centerY : pipeState.fullHeight / 2;
+  const cx = Number.isFinite(pipeState.centerX) ? pipeState.centerX : pipeState.fullWidth / 2;
+  const cy = Number.isFinite(pipeState.centerY) ? pipeState.centerY : pipeState.fullHeight / 2;
 
   const x = Math.max(0, Math.min(pipeState.fullWidth - roiW, Math.round(cx - roiW / 2)));
   const y = Math.max(0, Math.min(pipeState.fullHeight - roiH, Math.round(cy - roiH / 2)));
@@ -204,9 +235,9 @@ function computeTargetRoi() {
 
 function applyZoomedInnerSize(imgW, imgH) {
   const inner = document.getElementById("pipe-compare-inner");
-  if (pipeState.zoom > 0 && imgW > 0 && imgH > 0) {
-    inner.style.width = `${Math.round(imgW * pipeState.zoom)}px`;
-    inner.style.height = `${Math.round(imgH * pipeState.zoom)}px`;
+  if (pipeState.renderedZoom > 0 && imgW > 0 && imgH > 0) {
+    inner.style.width = `${Math.round(imgW * pipeState.renderedZoom)}px`;
+    inner.style.height = `${Math.round(imgH * pipeState.renderedZoom)}px`;
   } else {
     inner.style.width = "";
     inner.style.height = "";
@@ -301,21 +332,32 @@ async function getEmbeddedComparisonDataUrl(roi) {
 function loadImageElement(dataUrl) {
   return new Promise((resolve, reject) => {
     const img = new Image();
-    img.onload = () => resolve(img);
+    img.onload = () => {
+      if (typeof img.decode === "function") {
+        img.decode().then(() => resolve(img), () => resolve(img));
+      } else {
+        resolve(img);
+      }
+    };
     img.onerror = () => reject(new Error("Image decode error"));
     img.src = dataUrl;
   });
 }
 
-function recomputeDiffCanvas() {
+function recomputeDiffCanvas(imgA = pipeState.lastPrimaryImg, imgB = pipeState.lastSecondaryImg) {
   const active = pipeState.compareMode !== "none" && pipeState.viewMode === "diff";
   const canvas = document.getElementById("pipe-diff-canvas");
   const statsEl = document.getElementById("pipe-diff-stats");
   if (!active || !canvas) return;
 
-  const imgA = document.getElementById("pipe-img-primary");
-  const imgB = document.getElementById("pipe-img-secondary");
-  if (!imgA || !imgB || !imgA.complete || !imgB.complete || !imgA.naturalWidth || !imgB.naturalWidth) {
+  if (!imgA || !imgB || !imgA.complete || !imgB.complete || !imgA.naturalWidth || !imgA.naturalHeight || !imgB.naturalWidth || !imgB.naturalHeight) {
+    const ctxOut = canvas.getContext("2d");
+    if (ctxOut && canvas.width > 0 && canvas.height > 0) {
+      ctxOut.clearRect(0, 0, canvas.width, canvas.height);
+    }
+    if (statsEl) {
+      statsEl.textContent = "MAE —";
+    }
     return;
   }
 
@@ -501,7 +543,7 @@ async function renderPipeline() {
         pipeState.fullHeight !== primaryData.full_height;
       pipeState.fullWidth = primaryData.full_width;
       pipeState.fullHeight = primaryData.full_height;
-      if (dimsChanged && pipeState.zoom === 0) {
+      if ((dimsChanged && pipeState.zoom === 0) || !Number.isFinite(pipeState.centerX) || !Number.isFinite(pipeState.centerY)) {
         pipeState.centerX = pipeState.fullWidth / 2;
         pipeState.centerY = pipeState.fullHeight / 2;
       }
@@ -509,25 +551,59 @@ async function renderPipeline() {
 
     if (primaryData.roi) {
       pipeState.activeRoi = primaryData.roi;
+      pipeState.centerX = primaryData.roi.x + primaryData.roi.w / 2;
+      pipeState.centerY = primaryData.roi.y + primaryData.roi.h / 2;
     } else if (pipeState.zoom === 0) {
       pipeState.activeRoi = null;
       pipeState.fitDataUrl = primaryData.image_data_url;
     }
 
+    // Pre-decode detached Image elements before swapping so split & diff canvas update atomically
+    // and recomputeDiffCanvas never reads from a display:none DOM <img>.
+    const isDiffAtDecode = pipeState.compareMode !== "none" && pipeState.viewMode === "diff";
+    const isSplitAtDecode = pipeState.compareMode !== "none" && !isDiffAtDecode;
+    const [loadedPrimary, loadedSecondary, domPrimary, domSecondary] = await Promise.all([
+      loadImageElement(primaryData.image_data_url),
+      secondaryUrl ? loadImageElement(secondaryUrl) : Promise.resolve(null),
+      !isDiffAtDecode ? loadImageElement(primaryData.image_data_url) : Promise.resolve(null),
+      isSplitAtDecode && secondaryUrl ? loadImageElement(secondaryUrl) : Promise.resolve(null),
+    ]);
+    if (token !== pipeState.renderToken) return;
+
+    const prevRenderedRoi = pipeState.renderedRoi;
+    const prevRenderedZoom = pipeState.renderedZoom;
+    const nextRenderedRoi = pipeState.activeRoi ? { ...pipeState.activeRoi } : null;
+
+    pipeState.lastPrimaryImg = loadedPrimary;
+    pipeState.lastSecondaryImg = loadedSecondary;
+    pipeState.renderedRoi = nextRenderedRoi;
+    pipeState.renderedZoom = pipeState.zoom;
+
     const primaryImg = document.getElementById("pipe-img-primary");
     const secondaryImg = document.getElementById("pipe-img-secondary");
 
-    // Pre-decode images before swapping so split & diff canvas update atomically
-    const loadTasks = [loadImageElement(primaryData.image_data_url)];
-    if (secondaryUrl) {
-      loadTasks.push(loadImageElement(secondaryUrl));
+    if (domPrimary && primaryImg) {
+      domPrimary.id = "pipe-img-primary";
+      domPrimary.className = "compare-img";
+      domPrimary.alt = "Pure-Julia pipeline output";
+      domPrimary.draggable = false;
+      primaryImg.replaceWith(domPrimary);
+    } else if (primaryImg) {
+      primaryImg.src = primaryData.image_data_url;
     }
-    await Promise.all(loadTasks);
-    if (token !== pipeState.renderToken) return;
 
-    primaryImg.src = primaryData.image_data_url;
-    if (secondaryUrl) {
-      secondaryImg.src = secondaryUrl;
+    if (secondaryImg) {
+      if (domSecondary) {
+        domSecondary.id = "pipe-img-secondary";
+        domSecondary.className = "compare-img";
+        domSecondary.alt = "Comparison reference";
+        domSecondary.draggable = false;
+        secondaryImg.replaceWith(domSecondary);
+      } else if (secondaryUrl) {
+        secondaryImg.src = secondaryUrl;
+      } else {
+        secondaryImg.removeAttribute("src");
+      }
     }
 
     applyZoomedInnerSize(primaryData.width, primaryData.height);
@@ -541,13 +617,39 @@ async function renderPipeline() {
     pipeState.lastHistogram = primaryData.histogram;
     redrawOutputHistogram();
     updateZoomUI();
-    updateMinimap();
     updateCompareVisibility();
-    if (pipeState.compareMode !== "none" && pipeState.viewMode === "diff" && secondaryUrl) {
-      recomputeDiffCanvas();
+    if (pipeState.compareMode !== "none" && pipeState.viewMode === "diff") {
+      recomputeDiffCanvas(loadedPrimary, loadedSecondary);
+    }
+
+    // Atomically clear (or rebase, if actively dragging) the pan transform right as new pixels paint
+    if (
+      pipeState.isPanning &&
+      pipeState.panAdjustHandler &&
+      prevRenderedRoi &&
+      nextRenderedRoi &&
+      prevRenderedZoom > 0 &&
+      prevRenderedZoom === pipeState.renderedZoom
+    ) {
+      const deltaScreenX = (nextRenderedRoi.x - prevRenderedRoi.x) * pipeState.renderedZoom;
+      const deltaScreenY = (nextRenderedRoi.y - prevRenderedRoi.y) * pipeState.renderedZoom;
+      pipeState.panAdjustHandler(deltaScreenX, deltaScreenY);
+    } else {
+      clearPendingPan();
+      updateMinimap();
     }
   } catch (err) {
     if (token === pipeState.renderToken) {
+      if (!pipeState.isPanning) {
+        clearPendingPan();
+        pipeState.activeRoi = pipeState.renderedRoi ? { ...pipeState.renderedRoi } : null;
+        if (pipeState.renderedRoi) {
+          pipeState.centerX = pipeState.renderedRoi.x + pipeState.renderedRoi.w / 2;
+          pipeState.centerY = pipeState.renderedRoi.y + pipeState.renderedRoi.h / 2;
+        }
+        updateZoomUI();
+        updateMinimap();
+      }
       showToast(`Pipeline render error: ${err.message}`, "error", 5000);
     }
   } finally {
@@ -565,6 +667,9 @@ function setZoom(newZoom, focusX = null, focusY = null) {
   if (focusX !== null && focusY !== null) {
     pipeState.centerX = Math.max(0, Math.min(pipeState.fullWidth, focusX));
     pipeState.centerY = Math.max(0, Math.min(pipeState.fullHeight, focusY));
+  }
+  if (newZoom === 0) {
+    clearPendingPan();
   }
   updateZoomUI();
   renderPipeline();
@@ -603,8 +708,34 @@ function wireStageInteractions() {
   let dragMode = null; // "split" | "pan" | "minimap"
   let panStartX = 0;
   let panStartY = 0;
-  let panDx = 0;
-  let panDy = 0;
+  let panBaseX = 0;
+  let panBaseY = 0;
+  let panMoved = false;
+
+  const updatePanPreview = (rawX, rawY) => {
+    const r = pipeState.renderedRoi;
+    const z = pipeState.renderedZoom;
+    if (!r || z <= 0) return;
+    const bounds = computePanBounds(r, z);
+    const clampedX = Math.max(bounds.minX, Math.min(bounds.maxX, rawX));
+    const clampedY = Math.max(bounds.minY, Math.min(bounds.maxY, rawY));
+    pipeState.pendingPanX = clampedX;
+    pipeState.pendingPanY = clampedY;
+    inner.style.transform = `translate(${clampedX}px, ${clampedY}px)`;
+    const previewRoi = {
+      x: Math.max(0, Math.min(pipeState.fullWidth - r.w, r.x - clampedX / z)),
+      y: Math.max(0, Math.min(pipeState.fullHeight - r.h, r.y - clampedY / z)),
+      w: r.w,
+      h: r.h,
+    };
+    updateMinimap(previewRoi);
+  };
+
+  pipeState.panAdjustHandler = (deltaScreenX, deltaScreenY) => {
+    panBaseX += deltaScreenX;
+    panBaseY += deltaScreenY;
+    updatePanPreview(pipeState.pendingPanX + deltaScreenX, pipeState.pendingPanY + deltaScreenY);
+  };
 
   const updateSplitFromClientX = (clientX) => {
     const rect = inner.getBoundingClientRect();
@@ -651,11 +782,13 @@ function wireStageInteractions() {
   });
 
   // Image click (in Fit -> zoom 200% at clicked detail) or drag-pan (when zoomed)
-  inner.addEventListener("mousedown", (e) => {
+  stage.addEventListener("mousedown", (e) => {
     if (e.button !== 0) return;
     if (e.target.closest("#pipe-compare-divider")) return;
+    if (e.target.closest("#pipe-minimap")) return;
 
     if (pipeState.zoom === 0) {
+      if (!e.target.closest("#pipe-compare-inner")) return;
       // Click-to-inspect at 200% centered on clicked image coordinate
       const rect = inner.getBoundingClientRect();
       if (rect.width > 0 && rect.height > 0 && pipeState.fullWidth > 0 && pipeState.fullHeight > 0) {
@@ -666,12 +799,16 @@ function wireStageInteractions() {
       return;
     }
 
+    if (!pipeState.renderedRoi || pipeState.renderedZoom <= 0) return;
+
     e.preventDefault();
     dragMode = "pan";
+    pipeState.isPanning = true;
     panStartX = e.clientX;
     panStartY = e.clientY;
-    panDx = 0;
-    panDy = 0;
+    panBaseX = pipeState.pendingPanX;
+    panBaseY = pipeState.pendingPanY;
+    panMoved = false;
     inner.classList.add("panning");
   });
 
@@ -679,28 +816,53 @@ function wireStageInteractions() {
     if (dragMode === "split") {
       updateSplitFromClientX(e.clientX);
     } else if (dragMode === "pan") {
-      panDx = e.clientX - panStartX;
-      panDy = e.clientY - panStartY;
-      inner.style.transform = `translate(${panDx}px, ${panDy}px)`;
+      const dx = e.clientX - panStartX;
+      const dy = e.clientY - panStartY;
+      if (Math.abs(dx) > 2 || Math.abs(dy) > 2) {
+        panMoved = true;
+      }
+      updatePanPreview(panBaseX + dx, panBaseY + dy);
     } else if (dragMode === "minimap") {
       panMinimapToClient(e.clientX, e.clientY);
     }
   });
 
-  window.addEventListener("mouseup", () => {
+  const finishDrag = () => {
     if (dragMode === "pan") {
       inner.classList.remove("panning");
-      inner.style.transform = "";
-      if (Math.abs(panDx) > 2 || Math.abs(panDy) > 2) {
-        pipeState.centerX -= panDx / pipeState.zoom;
-        pipeState.centerY -= panDy / pipeState.zoom;
+      pipeState.isPanning = false;
+      dragMode = null;
+
+      const r = pipeState.renderedRoi;
+      const z = pipeState.renderedZoom || pipeState.zoom;
+      const deltaFromBaseX = pipeState.pendingPanX - panBaseX;
+      const deltaFromBaseY = pipeState.pendingPanY - panBaseY;
+      const didShift = panMoved && (Math.abs(deltaFromBaseX) >= 1 || Math.abs(deltaFromBaseY) >= 1);
+
+      if (didShift && r && z > 0) {
+        // Keep inner.style.transform intact until renderPipeline() swaps in the new ROI + diff canvas
+        pipeState.centerX = r.x + r.w / 2 - pipeState.pendingPanX / z;
+        pipeState.centerY = r.y + r.h / 2 - pipeState.pendingPanY / z;
         renderPipeline();
+      } else if (Math.abs(panBaseX) <= 2 && Math.abs(panBaseY) <= 2) {
+        // Tiny click jitter with no prior pending pan — settle back to (0, 0) without fetching
+        clearPendingPan();
+        updateMinimap();
+      } else {
+        // Restore prior in-flight pan offset without restarting the fetch
+        updatePanPreview(panBaseX, panBaseY);
       }
+      return;
     } else if (dragMode === "minimap") {
+      dragMode = null;
       renderPipeline();
+      return;
     }
     dragMode = null;
-  });
+  };
+
+  window.addEventListener("mouseup", finishDrag);
+  window.addEventListener("blur", finishDrag);
 
   window.addEventListener(
     "touchmove",
@@ -722,6 +884,11 @@ function wireStageInteractions() {
     (e) => {
       if (!pipeState.fullWidth || !pipeState.fullHeight) return;
       e.preventDefault();
+      if (dragMode === "pan") {
+        inner.classList.remove("panning");
+        pipeState.isPanning = false;
+        dragMode = null;
+      }
       const idx = ZOOM_LEVELS.indexOf(pipeState.zoom);
       const nextIdx = e.deltaY < 0
         ? Math.min(ZOOM_LEVELS.length - 1, idx + 1)
@@ -729,14 +896,17 @@ function wireStageInteractions() {
       if (nextIdx === idx) return;
 
       const rect = inner.getBoundingClientRect();
-      let focusX = pipeState.centerX;
-      let focusY = pipeState.centerY;
+      let focusX = Number.isFinite(pipeState.centerX) ? pipeState.centerX : pipeState.fullWidth / 2;
+      let focusY = Number.isFinite(pipeState.centerY) ? pipeState.centerY : pipeState.fullHeight / 2;
       if (rect.width > 0 && rect.height > 0) {
         const u = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
         const v = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
-        if (pipeState.zoom === 0) {
+        if (pipeState.renderedZoom === 0) {
           focusX = u * pipeState.fullWidth;
           focusY = v * pipeState.fullHeight;
+        } else if (pipeState.renderedRoi) {
+          focusX = pipeState.renderedRoi.x + u * pipeState.renderedRoi.w;
+          focusY = pipeState.renderedRoi.y + v * pipeState.renderedRoi.h;
         } else if (pipeState.activeRoi) {
           focusX = pipeState.activeRoi.x + u * pipeState.activeRoi.w;
           focusY = pipeState.activeRoi.y + v * pipeState.activeRoi.h;
@@ -930,6 +1100,7 @@ export function initPipelineTab({ getCurrentFile }) {
     pipeState.compareMode = e.target.value;
     if (pipeState.compareMode === "none") {
       pipeState.viewMode = "split";
+      pipeState.lastSecondaryImg = null;
     }
     updateCompareVisibility();
     renderPipeline();
@@ -948,6 +1119,11 @@ export function initPipelineTab({ getCurrentFile }) {
     pipeState.toneCurve = "srgb";
     pipeState.zoom = 0;
     pipeState.activeRoi = null;
+    pipeState.renderedRoi = null;
+    pipeState.renderedZoom = 0;
+    pipeState.centerX = pipeState.fullWidth > 0 ? pipeState.fullWidth / 2 : null;
+    pipeState.centerY = pipeState.fullHeight > 0 ? pipeState.fullHeight / 2 : null;
+    clearPendingPan();
     syncControlsFromState();
     renderPipeline();
   });
@@ -984,14 +1160,19 @@ export async function loadPipelineTab(fileId, calib, previews) {
   if (isNewFile) {
     pipeState.zoom = 0;
     pipeState.activeRoi = null;
+    pipeState.renderedRoi = null;
+    pipeState.renderedZoom = 0;
     pipeState.fullWidth = 0;
     pipeState.fullHeight = 0;
-    pipeState.centerX = 0;
-    pipeState.centerY = 0;
+    pipeState.centerX = null;
+    pipeState.centerY = null;
     pipeState.fitDataUrl = null;
+    pipeState.lastPrimaryImg = null;
+    pipeState.lastSecondaryImg = null;
     pipeState.embeddedCanvasKey = null;
     pipeState.embeddedCanvas = null;
     pipeState.embeddedNotifiedFile = null;
+    clearPendingPan();
     const gains = calib?.wb_gains || [1.0, 1.0, 1.0];
     pipeState.wbGains = [
       Math.max(0.4, Math.min(3.5, Number(gains[0]) || 1.0)),
