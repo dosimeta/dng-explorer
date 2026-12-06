@@ -1,5 +1,957 @@
-# Stub: implemented by pipeline worker
-function run_pipeline end
-function convert_dng end
-function export_image end
-function encode_png_bytes end
+# Multithreaded pure-Julia step-by-step DNG conversion pipeline and image exporter
+
+# --- Tone Curve Helpers ---
+
+@inline function _aces_filmic_f32(x::Float32)::Float32
+    y = max(x, 0.0f0)
+    num = y * (2.51f0 * y + 0.03f0)
+    den = y * (2.43f0 * y + 0.59f0) + 0.14f0
+    return clamp(num / den, 0.0f0, 1.0f0)
+end
+
+function _build_tone_curve_lut(pts::Vector{NTuple{2, Float64}}; n::Int=4096)::Union{Vector{Float32}, Nothing}
+    length(pts) >= 2 || return nothing
+    sorted = sort(pts; by=first)
+    lut = Vector{Float32}(undef, n)
+    m = length(sorted)
+    j = 1
+    @inbounds for i in 1:n
+        x = Float64(i - 1) / Float64(n - 1)
+        while j < m - 1 && sorted[j + 1][1] < x
+            j += 1
+        end
+        x0, y0 = sorted[j]
+        x1, y1 = sorted[j + 1]
+        if x <= x0
+            y = y0
+        elseif x >= x1 || x1 <= x0
+            y = y1
+        else
+            t = (x - x0) / (x1 - x0)
+            y = y0 + t * (y1 - y0)
+        end
+        lut[i] = clamp(Float32(y), 0.0f0, 1.0f0)
+    end
+    return lut
+end
+
+@inline function _eval_lut_f32(lut::Vector{Float32}, x::Float32)::Float32
+    n = length(lut)
+    pos = clamp(x, 0.0f0, 1.0f0) * Float32(n - 1)
+    i0 = floor(Int, pos) + 1
+    i1 = min(i0 + 1, n)
+    frac = pos - Float32(i0 - 1)
+    @inbounds return lut[i0] + frac * (lut[i1] - lut[i0])
+end
+
+# --- Stage Visualization & Output Histogram ---
+
+function _mosaic_to_visual_rgb(mosaic::Matrix{Float32}, pat::NTuple{4, UInt8})::Array{Float32, 3}
+    h, w = size(mosaic)
+    out = zeros(Float32, h, w, 3)
+    Threads.@threads for c in 1:w
+        cp0 = (c - 1) & 1
+        @inbounds for r in 1:h
+            pidx = (((r - 1) & 1) << 1) + cp0 + 1
+            ch = Int(pat[pidx]) + 1 # 1=R, 2=G, 3=B
+            out[r, c, ch] = _srgb_oetf_f32(clamp(mosaic[r, c], 0.0f0, 1.0f0))
+        end
+    end
+    return out
+end
+
+function _compute_rgb_histograms(img::Array{Float32, 3})
+    h, w, _ = size(img)
+    nchunks = min(max(Threads.nthreads(), 1), max(w, 1))
+    local_r = [zeros(Int, 256) for _ in 1:nchunks]
+    local_g = [zeros(Int, 256) for _ in 1:nchunks]
+    local_b = [zeros(Int, 256) for _ in 1:nchunks]
+
+    Threads.@threads for chunk in 1:nchunks
+        c_start = div((chunk - 1) * w, nchunks) + 1
+        c_end   = div(chunk * w, nchunks)
+        hr = local_r[chunk]
+        hg = local_g[chunk]
+        hb = local_b[chunk]
+        @inbounds for c in c_start:c_end
+            for r in 1:h
+                br = clamp(floor(Int, clamp(img[r, c, 1], 0.0f0, 1.0f0) * 255.0f0) + 1, 1, 256)
+                bg = clamp(floor(Int, clamp(img[r, c, 2], 0.0f0, 1.0f0) * 255.0f0) + 1, 1, 256)
+                bb = clamp(floor(Int, clamp(img[r, c, 3], 0.0f0, 1.0f0) * 255.0f0) + 1, 1, 256)
+                hr[br] += 1
+                hg[bg] += 1
+                hb[bb] += 1
+            end
+        end
+    end
+
+    hist_r = local_r[1]
+    hist_g = local_g[1]
+    hist_b = local_b[1]
+    for k in 2:nchunks
+        @inbounds hist_r .+= local_r[k]
+        @inbounds hist_g .+= local_g[k]
+        @inbounds hist_b .+= local_b[k]
+    end
+    return hist_r, hist_g, hist_b
+end
+
+# --- Stage 1: Linearize + Black/White Normalize (+ optional Bayer-aligned preview downsample) ---
+
+function _normalize_fullres_kernel!(
+    mosaic::Matrix{Float32},
+    raw_mat::Matrix{UInt16},
+    rx0::Int, ry0::Int,
+    bl22::NTuple{4, Float32},
+    inv22::NTuple{4, Float32},
+    lin_f32::Vector{Float32},
+)
+    out_h, out_w = size(mosaic)
+    has_lin = !isempty(lin_f32)
+    lin_len = length(lin_f32)
+
+    Threads.@threads for c in 1:out_w
+        src_c = rx0 + c
+        cp0 = (c - 1) & 1
+        b_even = bl22[cp0 + 1]
+        b_odd  = bl22[2 + cp0 + 1]
+        i_even = inv22[cp0 + 1]
+        i_odd  = inv22[2 + cp0 + 1]
+        if has_lin
+            @inbounds for r in 1:out_h
+                dn = Int(raw_mat[ry0 + r, src_c])
+                v = lin_f32[clamp(dn + 1, 1, lin_len)]
+                if (r & 1) == 1
+                    mosaic[r, c] = clamp((v - b_even) * i_even, 0.0f0, 1.0f0)
+                else
+                    mosaic[r, c] = clamp((v - b_odd) * i_odd, 0.0f0, 1.0f0)
+                end
+            end
+        else
+            @inbounds begin
+                r = 1
+                while r + 1 <= out_h
+                    v0 = Float32(raw_mat[ry0 + r, src_c])
+                    v1 = Float32(raw_mat[ry0 + r + 1, src_c])
+                    mosaic[r, c]     = clamp((v0 - b_even) * i_even, 0.0f0, 1.0f0)
+                    mosaic[r + 1, c] = clamp((v1 - b_odd) * i_odd, 0.0f0, 1.0f0)
+                    r += 2
+                end
+                if r <= out_h
+                    v0 = Float32(raw_mat[ry0 + r, src_c])
+                    mosaic[r, c] = clamp((v0 - b_even) * i_even, 0.0f0, 1.0f0)
+                end
+            end
+        end
+    end
+    return mosaic
+end
+
+function _normalize_downsampled_kernel!(
+    mosaic::Matrix{Float32},
+    raw_mat::Matrix{UInt16},
+    rx0::Int, ry0::Int,
+    nb_h::Int, nb_w::Int,
+    block_stride::Int,
+    bl22::NTuple{4, Float32},
+    inv22::NTuple{4, Float32},
+    lin_f32::Vector{Float32},
+)
+    has_lin = !isempty(lin_f32)
+    lin_len = length(lin_f32)
+    step_cells = 2 * block_stride
+    tap_step = max(1, fld(block_stride, 2))
+    bl00, bl01, bl10, bl11 = bl22
+    inv00, inv01, inv10, inv11 = inv22
+
+    Threads.@threads for bc in 0:(nb_w - 1)
+        sc0 = rx0 + bc * step_cells
+        dc0 = 2 * bc + 1
+        @inbounds for br in 0:(nb_h - 1)
+            sr0 = ry0 + br * step_cells
+            dr0 = 2 * br + 1
+            s00 = 0.0f0; s01 = 0.0f0; s10 = 0.0f0; s11 = 0.0f0
+            ntaps = 0
+            for tc in 0:tap_step:(block_stride - 1)
+                cc = sc0 + 2 * tc + 1
+                for tr in 0:tap_step:(block_stride - 1)
+                    rr = sr0 + 2 * tr + 1
+                    if has_lin
+                        s00 += lin_f32[clamp(Int(raw_mat[rr,     cc    ]) + 1, 1, lin_len)]
+                        s01 += lin_f32[clamp(Int(raw_mat[rr,     cc + 1]) + 1, 1, lin_len)]
+                        s10 += lin_f32[clamp(Int(raw_mat[rr + 1, cc    ]) + 1, 1, lin_len)]
+                        s11 += lin_f32[clamp(Int(raw_mat[rr + 1, cc + 1]) + 1, 1, lin_len)]
+                    else
+                        s00 += Float32(raw_mat[rr,     cc    ])
+                        s01 += Float32(raw_mat[rr,     cc + 1])
+                        s10 += Float32(raw_mat[rr + 1, cc    ])
+                        s11 += Float32(raw_mat[rr + 1, cc + 1])
+                    end
+                    ntaps += 1
+                end
+            end
+            inv_n = 1.0f0 / Float32(ntaps)
+            mosaic[dr0,     dc0    ] = clamp((s00 * inv_n - bl00) * inv00, 0.0f0, 1.0f0)
+            mosaic[dr0,     dc0 + 1] = clamp((s01 * inv_n - bl01) * inv01, 0.0f0, 1.0f0)
+            mosaic[dr0 + 1, dc0    ] = clamp((s10 * inv_n - bl10) * inv10, 0.0f0, 1.0f0)
+            mosaic[dr0 + 1, dc0 + 1] = clamp((s11 * inv_n - bl11) * inv11, 0.0f0, 1.0f0)
+        end
+    end
+    return mosaic
+end
+
+function _stage_normalize_mosaic(
+    raw::RawSensorData,
+    calib::ColorCalibration,
+    rx0::Int, ry0::Int, rw0::Int, rh0::Int,
+    block_stride::Int,
+)::Matrix{Float32}
+    wl = Float32(_effective_white_level(raw, calib))
+    bl00 = Float32(_phase_black_level(calib.black_level, 1, 1))
+    bl01 = Float32(_phase_black_level(calib.black_level, 1, 2))
+    bl10 = Float32(_phase_black_level(calib.black_level, 2, 1))
+    bl11 = Float32(_phase_black_level(calib.black_level, 2, 2))
+    bl22 = (bl00, bl01, bl10, bl11)
+    inv22 = (
+        1.0f0 / max(wl - bl00, 1.0f0),
+        1.0f0 / max(wl - bl01, 1.0f0),
+        1.0f0 / max(wl - bl10, 1.0f0),
+        1.0f0 / max(wl - bl11, 1.0f0),
+    )
+
+    lin_tbl = calib.linearization_table
+    lin_f32 = (lin_tbl !== nothing && !isempty(lin_tbl)) ? Float32.(lin_tbl) : Float32[]
+
+    if block_stride <= 1
+        mosaic = Matrix{Float32}(undef, rh0, rw0)
+        return _normalize_fullres_kernel!(mosaic, raw.raw, rx0, ry0, bl22, inv22, lin_f32)
+    else
+        nb_w = max(1, fld(rw0, 2 * block_stride))
+        nb_h = max(1, fld(rh0, 2 * block_stride))
+        mosaic = Matrix{Float32}(undef, 2 * nb_h, 2 * nb_w)
+        return _normalize_downsampled_kernel!(mosaic, raw.raw, rx0, ry0, nb_h, nb_w, block_stride, bl22, inv22, lin_f32)
+    end
+end
+
+# --- Stage 2: White Balance ---
+
+function _resolve_wb_gains(calib::ColorCalibration, params::PipelineParams)::NTuple{3, Float32}
+    if params.wb_mode === :none
+        return (1.0f0, 1.0f0, 1.0f0)
+    elseif params.wb_mode === :custom
+        gr = Float32(params.wb_gains[1])
+        gg = Float32(params.wb_gains[2])
+        gb = Float32(params.wb_gains[3])
+        gr = (isfinite(gr) && gr > 0.0f0) ? gr : 1.0f0
+        gg = (isfinite(gg) && gg > 0.0f0) ? gg : 1.0f0
+        gb = (isfinite(gb) && gb > 0.0f0) ? gb : 1.0f0
+        return (gr, gg, gb)
+    else # :as_shot
+        gr = Float32(calib.wb_gains[1])
+        gg = Float32(calib.wb_gains[2])
+        gb = Float32(calib.wb_gains[3])
+        if !(isfinite(gr) && isfinite(gg) && isfinite(gb) && gr > 0.0f0 && gg > 0.0f0 && gb > 0.0f0)
+            return (1.0f0, 1.0f0, 1.0f0)
+        end
+        # Highlight-safe normalization: scale so min gain >= 1.0 (for normal Bayer sensors min == gg)
+        ref = min(gr, gg, gb)
+        return (gr / ref, gg / ref, gb / ref)
+    end
+end
+
+function _stage_white_balance!(
+    mosaic::Matrix{Float32},
+    pat::NTuple{4, UInt8},
+    gains::NTuple{3, Float32},
+)
+    h, w = size(mosaic)
+    g00 = gains[Int(pat[1]) + 1]
+    g01 = gains[Int(pat[2]) + 1]
+    g10 = gains[Int(pat[3]) + 1]
+    g11 = gains[Int(pat[4]) + 1]
+
+    Threads.@threads for c in 1:w
+        odd_c = (c & 1) == 1
+        ge = odd_c ? g00 : g01
+        go = odd_c ? g10 : g11
+        @inbounds begin
+            r = 1
+            while r + 1 <= h
+                mosaic[r, c]     = clamp(mosaic[r, c] * ge, 0.0f0, 1.0f0)
+                mosaic[r + 1, c] = clamp(mosaic[r + 1, c] * go, 0.0f0, 1.0f0)
+                r += 2
+            end
+            if r <= h
+                mosaic[r, c] = clamp(mosaic[r, c] * ge, 0.0f0, 1.0f0)
+            end
+        end
+    end
+    return mosaic
+end
+
+# --- Stage 3: Demosaicing (:half, :bilinear, :malvar) ---
+
+function _demosaic_half(mosaic::Matrix{Float32}, pat::NTuple{4, UInt8})::Array{Float32, 3}
+    h, w = size(mosaic)
+    out_h = max(1, h ÷ 2)
+    out_w = max(1, w ÷ 2)
+    rgb = Array{Float32, 3}(undef, out_h, out_w, 3)
+
+    _, ch_to_phase, _ = _cfa_phase_maps(pat)
+    r_rp, r_cp   = ch_to_phase[1]
+    g1_rp, g1_cp = ch_to_phase[2]
+    g2_rp, g2_cp = ch_to_phase[3]
+    b_rp, b_cp   = ch_to_phase[4]
+
+    Threads.@threads for ox in 1:out_w
+        c0 = 2 * (ox - 1)
+        @inbounds for oy in 1:out_h
+            r0 = 2 * (oy - 1)
+            rgb[oy, ox, 1] = mosaic[r0 + r_rp, c0 + r_cp]
+            rgb[oy, ox, 2] = 0.5f0 * (mosaic[r0 + g1_rp, c0 + g1_cp] + mosaic[r0 + g2_rp, c0 + g2_cp])
+            rgb[oy, ox, 3] = mosaic[r0 + b_rp, c0 + b_cp]
+        end
+    end
+    return rgb
+end
+
+@inline function _mirror_bayer(idx::Int, n::Int)::Int
+    # Parity-preserving mirror reflection inside [1, n]
+    if idx < 1
+        return min(n, 2 - idx)
+    elseif idx > n
+        return max(1, 2 * n - idx)
+    end
+    return idx
+end
+
+function _demosaic_bilinear(mosaic::Matrix{Float32}, pat::NTuple{4, UInt8})::Array{Float32, 3}
+    h, w = size(mosaic)
+    rgb = Array{Float32, 3}(undef, h, w, 3)
+    phase_to_ch, _, _ = _cfa_phase_maps(pat)
+    p11 = phase_to_ch[1, 1]
+    p21 = phase_to_ch[2, 1]
+    p12 = phase_to_ch[1, 2]
+    p22 = phase_to_ch[2, 2]
+
+    # Fast zero-branch interior
+    if h >= 3 && w >= 3
+        Threads.@threads for c in 2:(w - 1)
+            odd_c = (c & 1) == 1
+            ch_e = odd_c ? p11 : p12
+            ch_o = odd_c ? p21 : p22
+            @inbounds for r in 2:(h - 1)
+                ch = (r & 1) == 1 ? ch_e : ch_o
+                v = mosaic[r, c]
+                if ch == 1 # R
+                    rgb[r, c, 1] = v
+                    rgb[r, c, 2] = 0.25f0 * (mosaic[r - 1, c] + mosaic[r + 1, c] + mosaic[r, c - 1] + mosaic[r, c + 1])
+                    rgb[r, c, 3] = 0.25f0 * (mosaic[r - 1, c - 1] + mosaic[r - 1, c + 1] + mosaic[r + 1, c - 1] + mosaic[r + 1, c + 1])
+                elseif ch == 4 # B
+                    rgb[r, c, 1] = 0.25f0 * (mosaic[r - 1, c - 1] + mosaic[r - 1, c + 1] + mosaic[r + 1, c - 1] + mosaic[r + 1, c + 1])
+                    rgb[r, c, 2] = 0.25f0 * (mosaic[r - 1, c] + mosaic[r + 1, c] + mosaic[r, c - 1] + mosaic[r, c + 1])
+                    rgb[r, c, 3] = v
+                elseif ch == 2 # G1 (on R row, B col)
+                    rgb[r, c, 1] = 0.5f0 * (mosaic[r, c - 1] + mosaic[r, c + 1])
+                    rgb[r, c, 2] = v
+                    rgb[r, c, 3] = 0.5f0 * (mosaic[r - 1, c] + mosaic[r + 1, c])
+                else # ch == 3: G2 (on B row, R col)
+                    rgb[r, c, 1] = 0.5f0 * (mosaic[r - 1, c] + mosaic[r + 1, c])
+                    rgb[r, c, 2] = v
+                    rgb[r, c, 3] = 0.5f0 * (mosaic[r, c - 1] + mosaic[r, c + 1])
+                end
+            end
+        end
+    end
+
+    # 1-pixel border with parity-preserving mirror
+    @inbounds for r in 1:h, c in 1:w
+        (2 <= r <= h - 1 && 2 <= c <= w - 1) && continue
+        ch = phase_to_ch[((r - 1) & 1) + 1, ((c - 1) & 1) + 1]
+        rm1 = _mirror_bayer(r - 1, h); rp1 = _mirror_bayer(r + 1, h)
+        cm1 = _mirror_bayer(c - 1, w); cp1 = _mirror_bayer(c + 1, w)
+        v = mosaic[r, c]
+        if ch == 1
+            rgb[r, c, 1] = v
+            rgb[r, c, 2] = 0.25f0 * (mosaic[rm1, c] + mosaic[rp1, c] + mosaic[r, cm1] + mosaic[r, cp1])
+            rgb[r, c, 3] = 0.25f0 * (mosaic[rm1, cm1] + mosaic[rm1, cp1] + mosaic[rp1, cm1] + mosaic[rp1, cp1])
+        elseif ch == 4
+            rgb[r, c, 1] = 0.25f0 * (mosaic[rm1, cm1] + mosaic[rm1, cp1] + mosaic[rp1, cm1] + mosaic[rp1, cp1])
+            rgb[r, c, 2] = 0.25f0 * (mosaic[rm1, c] + mosaic[rp1, c] + mosaic[r, cm1] + mosaic[r, cp1])
+            rgb[r, c, 3] = v
+        elseif ch == 2
+            rgb[r, c, 1] = 0.5f0 * (mosaic[r, cm1] + mosaic[r, cp1])
+            rgb[r, c, 2] = v
+            rgb[r, c, 3] = 0.5f0 * (mosaic[rm1, c] + mosaic[rp1, c])
+        else
+            rgb[r, c, 1] = 0.5f0 * (mosaic[rm1, c] + mosaic[rp1, c])
+            rgb[r, c, 2] = v
+            rgb[r, c, 3] = 0.5f0 * (mosaic[r, cm1] + mosaic[r, cp1])
+        end
+    end
+
+    return rgb
+end
+
+function _demosaic_malvar(mosaic::Matrix{Float32}, pat::NTuple{4, UInt8})::Array{Float32, 3}
+    # Malvar, He, Cutler (ICASSP 2004): 5x5 gradient-corrected linear interpolation
+    h, w = size(mosaic)
+    if h < 5 || w < 5
+        return _demosaic_bilinear(mosaic, pat)
+    end
+
+    rgb = Array{Float32, 3}(undef, h, w, 3)
+    phase_to_ch, _, _ = _cfa_phase_maps(pat)
+    p11 = phase_to_ch[1, 1]
+    p21 = phase_to_ch[2, 1]
+    p12 = phase_to_ch[1, 2]
+    p22 = phase_to_ch[2, 2]
+
+    # Hot interior loop: r in 3:(h-2), c in 3:(w-2)
+    Threads.@threads for c in 3:(w - 2)
+        odd_c = (c & 1) == 1
+        ch_e = odd_c ? p11 : p12
+        ch_o = odd_c ? p21 : p22
+        @inbounds for r in 3:(h - 2)
+            ch = (r & 1) == 1 ? ch_e : ch_o
+            c0 = mosaic[r, c]
+
+            if ch == 1 || ch == 4
+                # Center is R (ch==1) or B (ch==4)
+                n_orth = mosaic[r - 1, c] + mosaic[r + 1, c] + mosaic[r, c - 1] + mosaic[r, c + 1]
+                n_diag = mosaic[r - 1, c - 1] + mosaic[r - 1, c + 1] + mosaic[r + 1, c - 1] + mosaic[r + 1, c + 1]
+                n_card2 = mosaic[r - 2, c] + mosaic[r + 2, c] + mosaic[r, c - 2] + mosaic[r, c + 2]
+
+                # G at R/B: (4*c0 + 2*n_orth - n_card2) / 8
+                g_val = clamp((4.0f0 * c0 + 2.0f0 * n_orth - n_card2) * 0.125f0, 0.0f0, 1.0f0)
+                # Opposite color (B at R, or R at B): (6*c0 + 2*n_diag - 1.5*n_card2) / 8
+                opp_val = clamp((6.0f0 * c0 + 2.0f0 * n_diag - 1.5f0 * n_card2) * 0.125f0, 0.0f0, 1.0f0)
+
+                if ch == 1 # R
+                    rgb[r, c, 1] = c0
+                    rgb[r, c, 2] = g_val
+                    rgb[r, c, 3] = opp_val
+                else # B
+                    rgb[r, c, 1] = opp_val
+                    rgb[r, c, 2] = g_val
+                    rgb[r, c, 3] = c0
+                end
+            else
+                # Center is G1 (ch==2: R horizontal, B vertical) or G2 (ch==3: R vertical, B horizontal)
+                n_diag = mosaic[r - 1, c - 1] + mosaic[r - 1, c + 1] + mosaic[r + 1, c - 1] + mosaic[r + 1, c + 1]
+                h1 = mosaic[r, c - 1] + mosaic[r, c + 1]
+                v1 = mosaic[r - 1, c] + mosaic[r + 1, c]
+                h2 = mosaic[r, c - 2] + mosaic[r, c + 2]
+                v2 = mosaic[r - 2, c] + mosaic[r + 2, c]
+
+                # Horizontal target color: (5*c0 + 4*h1 - n_diag - h2 + 0.5*v2) / 8
+                h_val = clamp((5.0f0 * c0 + 4.0f0 * h1 - n_diag - h2 + 0.5f0 * v2) * 0.125f0, 0.0f0, 1.0f0)
+                # Vertical target color:   (5*c0 + 4*v1 - n_diag - v2 + 0.5*h2) / 8
+                v_val = clamp((5.0f0 * c0 + 4.0f0 * v1 - n_diag - v2 + 0.5f0 * h2) * 0.125f0, 0.0f0, 1.0f0)
+
+                if ch == 2 # G1: R horizontal, B vertical
+                    rgb[r, c, 1] = h_val
+                    rgb[r, c, 2] = c0
+                    rgb[r, c, 3] = v_val
+                else # G2: R vertical, B horizontal
+                    rgb[r, c, 1] = v_val
+                    rgb[r, c, 2] = c0
+                    rgb[r, c, 3] = h_val
+                end
+            end
+        end
+    end
+
+    # 2-pixel border handled with exact parity-preserving mirror
+    @inbounds for r in 1:h, c in 1:w
+        (3 <= r <= h - 2 && 3 <= c <= w - 2) && continue
+        ch = phase_to_ch[((r - 1) & 1) + 1, ((c - 1) & 1) + 1]
+        rm1 = _mirror_bayer(r - 1, h); rp1 = _mirror_bayer(r + 1, h)
+        rm2 = _mirror_bayer(r - 2, h); rp2 = _mirror_bayer(r + 2, h)
+        cm1 = _mirror_bayer(c - 1, w); cp1 = _mirror_bayer(c + 1, w)
+        cm2 = _mirror_bayer(c - 2, w); cp2 = _mirror_bayer(c + 2, w)
+        c0 = mosaic[r, c]
+
+        if ch == 1 || ch == 4
+            n_orth = mosaic[rm1, c] + mosaic[rp1, c] + mosaic[r, cm1] + mosaic[r, cp1]
+            n_diag = mosaic[rm1, cm1] + mosaic[rm1, cp1] + mosaic[rp1, cm1] + mosaic[rp1, cp1]
+            n_card2 = mosaic[rm2, c] + mosaic[rp2, c] + mosaic[r, cm2] + mosaic[r, cp2]
+            g_val = clamp((4.0f0 * c0 + 2.0f0 * n_orth - n_card2) * 0.125f0, 0.0f0, 1.0f0)
+            opp_val = clamp((6.0f0 * c0 + 2.0f0 * n_diag - 1.5f0 * n_card2) * 0.125f0, 0.0f0, 1.0f0)
+            if ch == 1
+                rgb[r, c, 1] = c0; rgb[r, c, 2] = g_val; rgb[r, c, 3] = opp_val
+            else
+                rgb[r, c, 1] = opp_val; rgb[r, c, 2] = g_val; rgb[r, c, 3] = c0
+            end
+        else
+            n_diag = mosaic[rm1, cm1] + mosaic[rm1, cp1] + mosaic[rp1, cm1] + mosaic[rp1, cp1]
+            h1 = mosaic[r, cm1] + mosaic[r, cp1]
+            v1 = mosaic[rm1, c] + mosaic[rp1, c]
+            h2 = mosaic[r, cm2] + mosaic[r, cp2]
+            v2 = mosaic[rm2, c] + mosaic[rp2, c]
+            h_val = clamp((5.0f0 * c0 + 4.0f0 * h1 - n_diag - h2 + 0.5f0 * v2) * 0.125f0, 0.0f0, 1.0f0)
+            v_val = clamp((5.0f0 * c0 + 4.0f0 * v1 - n_diag - v2 + 0.5f0 * h2) * 0.125f0, 0.0f0, 1.0f0)
+            if ch == 2
+                rgb[r, c, 1] = h_val; rgb[r, c, 2] = c0; rgb[r, c, 3] = v_val
+            else
+                rgb[r, c, 1] = v_val; rgb[r, c, 2] = c0; rgb[r, c, 3] = h_val
+            end
+        end
+    end
+
+    return rgb
+end
+
+# --- Stage 4: Color Matrix Transform ---
+
+function _stage_color_matrix!(
+    rgb::Array{Float32, 3},
+    calib::ColorCalibration,
+    color_space::Symbol,
+    clamp_upper::Bool,
+)
+    color_space === :camera_raw && return rgb
+
+    M = color_space === :display_p3 ? calib.camera_to_p3 : calib.camera_to_srgb
+    (size(M) == (3, 3) && all(isfinite, M)) || return rgb
+
+    m11 = Float32(M[1, 1]); m12 = Float32(M[1, 2]); m13 = Float32(M[1, 3])
+    m21 = Float32(M[2, 1]); m22 = Float32(M[2, 2]); m23 = Float32(M[2, 3])
+    m31 = Float32(M[3, 1]); m32 = Float32(M[3, 2]); m33 = Float32(M[3, 3])
+
+    h, w, _ = size(rgb)
+    Threads.@threads for c in 1:w
+        @inbounds for r in 1:h
+            cr = rgb[r, c, 1]
+            cg = rgb[r, c, 2]
+            cb = rgb[r, c, 3]
+            or = m11 * cr + m12 * cg + m13 * cb
+            og = m21 * cr + m22 * cg + m23 * cb
+            ob = m31 * cr + m32 * cg + m33 * cb
+            if clamp_upper
+                rgb[r, c, 1] = clamp(or, 0.0f0, 1.0f0)
+                rgb[r, c, 2] = clamp(og, 0.0f0, 1.0f0)
+                rgb[r, c, 3] = clamp(ob, 0.0f0, 1.0f0)
+            else
+                rgb[r, c, 1] = max(or, 0.0f0)
+                rgb[r, c, 2] = max(og, 0.0f0)
+                rgb[r, c, 3] = max(ob, 0.0f0)
+            end
+        end
+    end
+    return rgb
+end
+
+# --- Stage 5: Exposure & Tone Mapping ---
+
+function _apply_tone_profile!(rgb::Array{Float32, 3}, gain::Float32, lut::Vector{Float32})
+    h, w, _ = size(rgb)
+    Threads.@threads for c in 1:w
+        @inbounds for r in 1:h
+            rgb[r, c, 1] = _srgb_oetf_f32(_eval_lut_f32(lut, rgb[r, c, 1] * gain))
+            rgb[r, c, 2] = _srgb_oetf_f32(_eval_lut_f32(lut, rgb[r, c, 2] * gain))
+            rgb[r, c, 3] = _srgb_oetf_f32(_eval_lut_f32(lut, rgb[r, c, 3] * gain))
+        end
+    end
+    return rgb
+end
+
+function _stage_exposure_and_tone!(
+    rgb::Array{Float32, 3},
+    calib::ColorCalibration,
+    params::PipelineParams,
+)
+    ev = Float32(params.exposure_ev) + (params.apply_baseline_exposure ? Float32(calib.baseline_exposure) : 0.0f0)
+    gain = exp2(ev)
+    tc = params.tone_curve
+    lut = tc === :profile ? _build_tone_curve_lut(calib.profile_tone_curve) : nothing
+
+    h, w, _ = size(rgb)
+    if tc === :linear
+        Threads.@threads for c in 1:w
+            @inbounds for r in 1:h
+                rgb[r, c, 1] = clamp(rgb[r, c, 1] * gain, 0.0f0, 1.0f0)
+                rgb[r, c, 2] = clamp(rgb[r, c, 2] * gain, 0.0f0, 1.0f0)
+                rgb[r, c, 3] = clamp(rgb[r, c, 3] * gain, 0.0f0, 1.0f0)
+            end
+        end
+    elseif tc === :filmic
+        Threads.@threads for c in 1:w
+            @inbounds for r in 1:h
+                rgb[r, c, 1] = _srgb_oetf_f32(_aces_filmic_f32(rgb[r, c, 1] * gain))
+                rgb[r, c, 2] = _srgb_oetf_f32(_aces_filmic_f32(rgb[r, c, 2] * gain))
+                rgb[r, c, 3] = _srgb_oetf_f32(_aces_filmic_f32(rgb[r, c, 3] * gain))
+            end
+        end
+    elseif tc === :profile && lut !== nothing
+        _apply_tone_profile!(rgb, gain, lut)
+    else # :srgb (and fallback when :profile has no curve)
+        Threads.@threads for c in 1:w
+            @inbounds for r in 1:h
+                rgb[r, c, 1] = _srgb_oetf_f32(rgb[r, c, 1] * gain)
+                rgb[r, c, 2] = _srgb_oetf_f32(rgb[r, c, 2] * gain)
+                rgb[r, c, 3] = _srgb_oetf_f32(rgb[r, c, 3] * gain)
+            end
+        end
+    end
+    return rgb
+end
+
+function _apply_default_crop(
+    rgb::Array{Float32, 3},
+    raw::RawSensorData,
+    calib::ColorCalibration,
+)::Array{Float32, 3}
+    calib.default_crop_size === nothing && return rgb
+    cur_h, cur_w, _ = size(rgb)
+    ox_full, oy_full = calib.default_crop_origin
+    cw_full, ch_full = calib.default_crop_size
+    (cw_full > 0.0 && ch_full > 0.0) || return rgb
+
+    sx = Float64(cur_w) / Float64(max(raw.width, 1))
+    sy = Float64(cur_h) / Float64(max(raw.height, 1))
+
+    c0 = clamp(round(Int, ox_full * sx) + 1, 1, cur_w)
+    r0 = clamp(round(Int, oy_full * sy) + 1, 1, cur_h)
+    cw = clamp(round(Int, cw_full * sx), 1, cur_w - c0 + 1)
+    ch = clamp(round(Int, ch_full * sy), 1, cur_h - r0 + 1)
+
+    if r0 == 1 && c0 == 1 && ch == cur_h && cw == cur_w
+        return rgb
+    end
+    return copy(@view rgb[r0:(r0 + ch - 1), c0:(c0 + cw - 1), :])
+end
+
+"""
+    run_pipeline(raw::RawSensorData, calib::ColorCalibration, params::PipelineParams=PipelineParams()) -> PipelineResult
+
+Executes the educational step-by-step pure-Julia raw conversion pipeline up to `params.stage`
+(`:raw_norm`, `:white_balance`, `:demosaic`, `:color_matrix`, or `:final`), recording accurate
+per-stage timings and 256-bin RGB output histograms.
+"""
+function run_pipeline(
+    raw::RawSensorData,
+    calib::ColorCalibration,
+    params::PipelineParams=PipelineParams(),
+)::PipelineResult
+    params.stage in (:raw_norm, :white_balance, :demosaic, :color_matrix, :final) ||
+        throw(ArgumentError("Unsupported pipeline stage: $(params.stage)"))
+    params.demosaic in (:half, :bilinear, :malvar) ||
+        throw(ArgumentError("Unsupported demosaic algorithm: $(params.demosaic)"))
+    params.wb_mode in (:as_shot, :none, :custom) ||
+        throw(ArgumentError("Unsupported wb_mode: $(params.wb_mode)"))
+    params.color_space in (:srgb, :display_p3, :camera_raw) ||
+        throw(ArgumentError("Unsupported color_space: $(params.color_space)"))
+    params.tone_curve in (:srgb, :linear, :filmic, :profile) ||
+        throw(ArgumentError("Unsupported tone_curve: $(params.tone_curve)"))
+
+    t_total_start = time_ns()
+    timings = Pair{String, Float64}[]
+
+    sensor_h, sensor_w = size(raw.raw)
+    if params.crop_rect !== nothing
+        rx, ry, rw, rh = params.crop_rect
+        rx0 = clamp(rx & ~1, 0, max(0, sensor_w - 2))
+        ry0 = clamp(ry & ~1, 0, max(0, sensor_h - 2))
+        rw0 = clamp(rw, 2, sensor_w - rx0)
+        rh0 = clamp(rh, 2, sensor_h - ry0)
+    else
+        rx0 = 0
+        ry0 = 0
+        rw0 = sensor_w
+        rh0 = sensor_h
+    end
+
+    # Compute Bayer-block stride when preview_max_dim > 0
+    block_stride = 1
+    if params.preview_max_dim > 0
+        effective_max = (params.demosaic === :half && params.stage in (:demosaic, :color_matrix, :final)) ?
+            max(rw0 ÷ 2, rh0 ÷ 2) : max(rw0, rh0)
+        if effective_max > params.preview_max_dim
+            block_stride = max(1, cld(effective_max, params.preview_max_dim))
+        end
+    end
+
+    # Stage 1: Linearize + Black/White Normalization
+    t0 = time_ns()
+    mosaic = _stage_normalize_mosaic(raw, calib, rx0, ry0, rw0, rh0, block_stride)
+    push!(timings, "normalize" => (time_ns() - t0) / 1.0e6)
+
+    if params.stage === :raw_norm
+        img = _mosaic_to_visual_rgb(mosaic, raw.cfa_pattern)
+        hr, hg, hb = _compute_rgb_histograms(img)
+        total_ms = (time_ns() - t_total_start) / 1.0e6
+        return PipelineResult(img, size(img, 2), size(img, 1), params.stage, params.demosaic, timings, total_ms, hr, hg, hb)
+    end
+
+    # Stage 2: White Balance
+    t0 = time_ns()
+    wb_gains = _resolve_wb_gains(calib, params)
+    _stage_white_balance!(mosaic, raw.cfa_pattern, wb_gains)
+    push!(timings, "white_balance" => (time_ns() - t0) / 1.0e6)
+
+    if params.stage === :white_balance
+        img = _mosaic_to_visual_rgb(mosaic, raw.cfa_pattern)
+        hr, hg, hb = _compute_rgb_histograms(img)
+        total_ms = (time_ns() - t_total_start) / 1.0e6
+        return PipelineResult(img, size(img, 2), size(img, 1), params.stage, params.demosaic, timings, total_ms, hr, hg, hb)
+    end
+
+    # Stage 3: Demosaicing
+    t0 = time_ns()
+    rgb = if params.demosaic === :half
+        _demosaic_half(mosaic, raw.cfa_pattern)
+    elseif params.demosaic === :bilinear
+        _demosaic_bilinear(mosaic, raw.cfa_pattern)
+    else
+        _demosaic_malvar(mosaic, raw.cfa_pattern)
+    end
+    push!(timings, "demosaic ($(params.demosaic))" => (time_ns() - t0) / 1.0e6)
+
+    if params.stage === :demosaic
+        hr, hg, hb = _compute_rgb_histograms(rgb)
+        total_ms = (time_ns() - t_total_start) / 1.0e6
+        return PipelineResult(rgb, size(rgb, 2), size(rgb, 1), params.stage, params.demosaic, timings, total_ms, hr, hg, hb)
+    end
+
+    # Stage 4: Color Matrix Transform
+    t0 = time_ns()
+    is_final = (params.stage === :final)
+    _stage_color_matrix!(rgb, calib, params.color_space, !is_final)
+    push!(timings, "color_matrix ($(params.color_space))" => (time_ns() - t0) / 1.0e6)
+
+    if params.stage === :color_matrix
+        hr, hg, hb = _compute_rgb_histograms(rgb)
+        total_ms = (time_ns() - t_total_start) / 1.0e6
+        return PipelineResult(rgb, size(rgb, 2), size(rgb, 1), params.stage, params.demosaic, timings, total_ms, hr, hg, hb)
+    end
+
+    # Stage 5: Exposure, Tone Mapping & Default Crop
+    t0 = time_ns()
+    _stage_exposure_and_tone!(rgb, calib, params)
+    if params.apply_crop && params.crop_rect === nothing
+        rgb = _apply_default_crop(rgb, raw, calib)
+    end
+    push!(timings, "tone_curve ($(params.tone_curve))" => (time_ns() - t0) / 1.0e6)
+
+    hr, hg, hb = _compute_rgb_histograms(rgb)
+    total_ms = (time_ns() - t_total_start) / 1.0e6
+    return PipelineResult(rgb, size(rgb, 2), size(rgb, 1), params.stage, params.demosaic, timings, total_ms, hr, hg, hb)
+end
+
+# --- High-Level Converter (Pure-Julia or LibRaw Reference) ---
+
+function _downsample_rgb_f32(img::Array{Float32, 3}, max_dim::Int)::Array{Float32, 3}
+    h, w, _ = size(img)
+    (max_dim <= 0 || max(h, w) <= max_dim) && return img
+    scale = Float64(max_dim) / Float64(max(h, w))
+    out_w = max(1, round(Int, w * scale))
+    out_h = max(1, round(Int, h * scale))
+    out = Array{Float32, 3}(undef, out_h, out_w, 3)
+    sx = Float64(w) / Float64(out_w)
+    sy = Float64(h) / Float64(out_h)
+
+    Threads.@threads for ox in 1:out_w
+        x0 = clamp(floor(Int, (ox - 1) * sx) + 1, 1, w)
+        x1 = clamp(floor(Int, ox * sx), x0, w)
+        @inbounds for oy in 1:out_h
+            y0 = clamp(floor(Int, (oy - 1) * sy) + 1, 1, h)
+            y1 = clamp(floor(Int, oy * sy), y0, h)
+            sr = 0.0f0; sg = 0.0f0; sb = 0.0f0
+            cnt = 0
+            for ix in x0:x1, iy in y0:y1
+                sr += img[iy, ix, 1]
+                sg += img[iy, ix, 2]
+                sb += img[iy, ix, 3]
+                cnt += 1
+            end
+            inv_c = 1.0f0 / Float32(cnt)
+            out[oy, ox, 1] = sr * inv_c
+            out[oy, ox, 2] = sg * inv_c
+            out[oy, ox, 3] = sb * inv_c
+        end
+    end
+    return out
+end
+
+"""
+    convert_dng(path::AbstractString; params::PipelineParams=PipelineParams(), engine::Symbol=:julia, output_bps::Int=8) -> PipelineResult
+
+Converts a DNG file end-to-end using either the pure-Julia pipeline (`engine=:julia`)
+or LibRaw's reference renderer (`engine=:libraw`).
+"""
+function convert_dng(
+    path::AbstractString;
+    params::PipelineParams=PipelineParams(),
+    engine::Symbol=:julia,
+    output_bps::Int=8,
+)::PipelineResult
+    engine in (:julia, :libraw) || throw(ArgumentError("Unsupported engine: $(engine); expected :julia or :libraw"))
+
+    if engine === :julia
+        doc = parse_dng(path)
+        calib = extract_calibration(doc)
+        raw = decode_raw(path)
+        return run_pipeline(raw, calib, params)
+    else
+        t_start = time_ns()
+        timings = Pair{String, Float64}[]
+        use_cam_wb = (params.wb_mode !== :none)
+        out_color = params.color_space === :camera_raw ? 0 : 1
+
+        t0 = time_ns()
+        ref = render_libraw_reference(path; output_bps=output_bps, use_camera_wb=use_cam_wb, output_color=out_color)
+        push!(timings, "libraw_dcraw_process" => (time_ns() - t0) / 1.0e6)
+
+        t0 = time_ns()
+        h, w, _ = size(ref)
+        inv_max = output_bps == 16 ? (1.0f0 / 65535.0f0) : (1.0f0 / 255.0f0)
+        img = Array{Float32, 3}(undef, h, w, 3)
+        Threads.@threads for c in 1:w
+            @inbounds for r in 1:h
+                img[r, c, 1] = Float32(ref[r, c, 1]) * inv_max
+                img[r, c, 2] = Float32(ref[r, c, 2]) * inv_max
+                img[r, c, 3] = Float32(ref[r, c, 3]) * inv_max
+            end
+        end
+        if params.preview_max_dim > 0
+            img = _downsample_rgb_f32(img, params.preview_max_dim)
+        end
+        push!(timings, "convert_float32" => (time_ns() - t0) / 1.0e6)
+
+        hr, hg, hb = _compute_rgb_histograms(img)
+        total_ms = (time_ns() - t_start) / 1.0e6
+        return PipelineResult(img, size(img, 2), size(img, 1), :final, :libraw, timings, total_ms, hr, hg, hb)
+    end
+end
+
+# --- Image Conversion & Export Helpers ---
+
+function _to_rgb_n0f8(img::Array{UInt8, 3})::Matrix{RGB{N0f8}}
+    h, w, ch = size(img)
+    ch == 3 || throw(ArgumentError("Expected 3-channel RGB image, got $(ch)"))
+    out = Matrix{RGB{N0f8}}(undef, h, w)
+    Threads.@threads for c in 1:w
+        @inbounds for r in 1:h
+            out[r, c] = RGB{N0f8}(
+                reinterpret(N0f8, img[r, c, 1]),
+                reinterpret(N0f8, img[r, c, 2]),
+                reinterpret(N0f8, img[r, c, 3]),
+            )
+        end
+    end
+    return out
+end
+
+function _to_rgb_n0f8(img::Array{Float32, 3})::Matrix{RGB{N0f8}}
+    h, w, ch = size(img)
+    ch == 3 || throw(ArgumentError("Expected 3-channel RGB image, got $(ch)"))
+    out = Matrix{RGB{N0f8}}(undef, h, w)
+    Threads.@threads for c in 1:w
+        @inbounds for r in 1:h
+            r8 = round(UInt8, 255.0f0 * clamp(img[r, c, 1], 0.0f0, 1.0f0))
+            g8 = round(UInt8, 255.0f0 * clamp(img[r, c, 2], 0.0f0, 1.0f0))
+            b8 = round(UInt8, 255.0f0 * clamp(img[r, c, 3], 0.0f0, 1.0f0))
+            out[r, c] = RGB{N0f8}(
+                reinterpret(N0f8, r8),
+                reinterpret(N0f8, g8),
+                reinterpret(N0f8, b8),
+            )
+        end
+    end
+    return out
+end
+
+function _to_rgb_n0f16(img::Array{Float32, 3})::Matrix{RGB{N0f16}}
+    h, w, ch = size(img)
+    ch == 3 || throw(ArgumentError("Expected 3-channel RGB image, got $(ch)"))
+    out = Matrix{RGB{N0f16}}(undef, h, w)
+    Threads.@threads for c in 1:w
+        @inbounds for r in 1:h
+            r16 = round(UInt16, 65535.0f0 * clamp(img[r, c, 1], 0.0f0, 1.0f0))
+            g16 = round(UInt16, 65535.0f0 * clamp(img[r, c, 2], 0.0f0, 1.0f0))
+            b16 = round(UInt16, 65535.0f0 * clamp(img[r, c, 3], 0.0f0, 1.0f0))
+            out[r, c] = RGB{N0f16}(
+                reinterpret(N0f16, r16),
+                reinterpret(N0f16, g16),
+                reinterpret(N0f16, b16),
+            )
+        end
+    end
+    return out
+end
+
+function _infer_export_format(out_path::AbstractString, format::Symbol)::Symbol
+    if format !== :auto
+        format in (:png, :tiff, :jpeg) || throw(ArgumentError("Unsupported export format: $(format)"))
+        return format
+    end
+    ext = lowercase(splitext(out_path)[2])
+    if ext == ".png"
+        return :png
+    elseif ext == ".tif" || ext == ".tiff"
+        return :tiff
+    elseif ext == ".jpg" || ext == ".jpeg"
+        return :jpeg
+    else
+        throw(ArgumentError("Cannot infer export format from extension '$(ext)'; specify format=:png, :tiff, or :jpeg"))
+    end
+end
+
+"""
+    export_image(img::Array{Float32, 3}, out_path::AbstractString;
+                 format::Symbol=:auto, bit_depth::Int=8, jpeg_quality::Int=92) -> String
+
+Exports an `(H, W, 3)` `Float32` RGB image in `[0, 1]` to PNG (8- or 16-bit),
+TIFF (8- or 16-bit), or JPEG (configurable quality `1..100`). Returns `abspath(out_path)`.
+"""
+function export_image(
+    img::Array{Float32, 3},
+    out_path::AbstractString;
+    format::Symbol=:auto,
+    bit_depth::Int=8,
+    jpeg_quality::Int=92,
+)::String
+    (bit_depth == 8 || bit_depth == 16) || throw(ArgumentError("bit_depth must be 8 or 16, got $(bit_depth)"))
+    fmt = _infer_export_format(out_path, format)
+    abs_out = abspath(String(out_path))
+    parent = dirname(abs_out)
+    !isempty(parent) && !isdir(parent) && mkpath(parent)
+
+    if fmt === :png
+        if bit_depth == 16
+            PNGFiles.save(abs_out, _to_rgb_n0f16(img))
+        else
+            PNGFiles.save(abs_out, _to_rgb_n0f8(img))
+        end
+    elseif fmt === :tiff
+        if bit_depth == 16
+            TiffImages.save(abs_out, _to_rgb_n0f16(img))
+        else
+            TiffImages.save(abs_out, _to_rgb_n0f8(img))
+        end
+    elseif fmt === :jpeg
+        q = clamp(jpeg_quality, 1, 100)
+        JpegTurbo.jpeg_encode(abs_out, _to_rgb_n0f8(img); quality=q)
+    end
+
+    return abs_out
+end
+
+"""
+    encode_png_bytes(img::Array{UInt8, 3}) -> Vector{UInt8}
+    encode_png_bytes(img::Array{Float32, 3}) -> Vector{UInt8}
+
+Encodes an `(H, W, 3)` RGB image directly to in-memory PNG bytes for HTTP API responses.
+"""
+function encode_png_bytes(img::Array{UInt8, 3})::Vector{UInt8}
+    io = IOBuffer()
+    PNGFiles.save(io, _to_rgb_n0f8(img))
+    return take!(io)
+end
+
+function encode_png_bytes(img::Array{Float32, 3})::Vector{UInt8}
+    io = IOBuffer()
+    PNGFiles.save(io, _to_rgb_n0f8(img))
+    return take!(io)
+end
