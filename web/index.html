@@ -1,0 +1,718 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DngExplorer.jl — Adobe DNG Studio Inspector</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Persistent Top Header -->
+    <header class="topbar">
+      <div class="topbar-brand">
+        <span class="brand-dot" aria-hidden="true"></span>
+        <div class="brand-text">
+          <span class="brand-title">DngExplorer<span class="brand-ext">.jl</span></span>
+          <span class="brand-sub">DNG Scientific Inspector</span>
+        </div>
+      </div>
+
+      <div class="topbar-file-controls">
+        <label class="file-select-wrap" for="file-select">
+          <span class="field-prefix">DNG</span>
+          <select id="file-select" aria-label="Select DNG file">
+            <option value="">Discovering DNG files…</option>
+          </select>
+        </label>
+        <button id="btn-open-path" class="btn btn-secondary" type="button" title="Open an arbitrary local .DNG file path">
+          <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+            <path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.5 1.5h4.5A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5v-7Z" />
+          </svg>
+          Open Path…
+        </button>
+        <button id="btn-refresh-files" class="btn btn-icon" type="button" title="Rescan workspace directory">
+          <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+            <path d="M13.5 8a5.5 5.5 0 1 1-1.35-3.6M13.5 2.75v2.75h-2.75" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </button>
+      </div>
+
+      <div class="topbar-meta" id="topbar-meta">
+        <span class="meta-pill muted">No file loaded</span>
+      </div>
+    </header>
+
+    <!-- Navigation Tabs -->
+    <nav class="tabbar" role="tablist" aria-label="Explorer Views">
+      <button class="tab-btn active" role="tab" aria-selected="true" data-tab="overview">
+        <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+          <rect x="2" y="2.5" width="12" height="3" rx="0.8" />
+          <rect x="2" y="7.5" width="5.2" height="6" rx="0.8" />
+          <rect x="8.8" y="7.5" width="5.2" height="6" rx="0.8" />
+        </svg>
+        <span>1. Overview &amp; Byte Map</span>
+      </button>
+      <button class="tab-btn" role="tab" aria-selected="false" data-tab="ifd">
+        <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+          <path d="M3 3h10M5 7h8M7 11h6M3 3v8h4" stroke-linecap="round" stroke-linejoin="round" />
+        </svg>
+        <span>2. IFD &amp; Tag Explorer</span>
+      </button>
+      <button class="tab-btn" role="tab" aria-selected="false" data-tab="calibration">
+        <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+          <circle cx="8" cy="8" r="5.5" />
+          <path d="M8 2.5v11M2.5 8h11" opacity="0.55" />
+          <circle cx="8" cy="8" r="2" fill="currentColor" stroke="none" />
+        </svg>
+        <span>3. Previews &amp; Calibration</span>
+      </button>
+      <button class="tab-btn" role="tab" aria-selected="false" data-tab="raw">
+        <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+          <rect x="2" y="2" width="5" height="5" rx="0.6" />
+          <rect x="9" y="2" width="5" height="5" rx="0.6" />
+          <rect x="2" y="9" width="5" height="5" rx="0.6" />
+          <rect x="9" y="9" width="5" height="5" rx="0.6" />
+        </svg>
+        <span>4. Raw Sensor Inspector</span>
+      </button>
+      <button class="tab-btn" role="tab" aria-selected="false" data-tab="pipeline">
+        <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+          <path d="M2 4.5h3.5M8.5 4.5H14M2 11.5h7.5M12.5 11.5H14" stroke-linecap="round" />
+          <circle cx="7" cy="4.5" r="1.5" />
+          <circle cx="11" cy="11.5" r="1.5" />
+        </svg>
+        <span>5. Conversion Pipeline</span>
+      </button>
+    </nav>
+
+    <!-- Main Workspace -->
+    <main class="workspace" id="workspace">
+      <!-- Empty State -->
+      <div id="empty-state" class="empty-state hidden">
+        <div class="empty-card">
+          <div class="empty-icon">
+            <span class="brand-dot large"></span>
+          </div>
+          <h2>No DNG File Selected</h2>
+          <p>Select a discovered <code>.DNG</code> file from the top bar or click <strong>Open Path…</strong> to inspect any local Adobe Digital Negative.</p>
+          <button id="btn-empty-open" class="btn btn-primary" type="button">Open Local DNG Path…</button>
+        </div>
+      </div>
+
+      <!-- TAB 1: Overview & Byte Map -->
+      <section id="tab-overview" class="tab-panel active" data-panel="overview">
+        <div id="overview-summary-cards" class="summary-grid"></div>
+
+        <div class="panel-card">
+          <div class="panel-header">
+            <div>
+              <h2 class="panel-title">Proportional Byte Layout</h2>
+              <p class="panel-subtitle">Complete 100% file coverage from offset 0x00000000 to EOF. Click any segment to jump into the Hex Inspector.</p>
+            </div>
+            <div id="bytemap-legend" class="legend-row"></div>
+          </div>
+          <div class="bytemap-bar-wrap">
+            <div id="bytemap-bar" class="bytemap-bar" role="img" aria-label="Proportional byte layout"></div>
+            <div id="bytemap-tooltip" class="floating-tooltip hidden"></div>
+          </div>
+          <div id="bytemap-breakdown-strip" class="breakdown-strip"></div>
+        </div>
+
+        <div class="split-two-col overview-bottom">
+          <!-- Segment Table -->
+          <div class="panel-card flex-col">
+            <div class="panel-header compact">
+              <div>
+                <h2 class="panel-title">Byte Segments <span id="segment-count-badge" class="count-badge">0</span></h2>
+              </div>
+              <div class="filter-group">
+                <select id="segment-category-filter" aria-label="Filter segments by category">
+                  <option value="all">All Categories</option>
+                  <option value="header">Header</option>
+                  <option value="ifd">IFD Tables</option>
+                  <option value="tag_data">Tag Data</option>
+                  <option value="xmp">XMP XML</option>
+                  <option value="makernote">MakerNote</option>
+                  <option value="opcode">Opcodes</option>
+                  <option value="preview_data">Preview Data</option>
+                  <option value="raw_data">Raw CFA Data</option>
+                  <option value="padding">Padding</option>
+                </select>
+                <input id="segment-search" type="search" placeholder="Filter label / IFD…" />
+              </div>
+            </div>
+            <div class="table-scroll">
+              <table class="data-table" id="segment-table">
+                <thead>
+                  <tr>
+                    <th>Offset</th>
+                    <th>Length</th>
+                    <th>Category</th>
+                    <th>IFD / Label</th>
+                  </tr>
+                </thead>
+                <tbody id="segment-table-body"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- Hex + ASCII Inspector -->
+          <div class="panel-card flex-col" id="hex-inspector-card">
+            <div class="panel-header compact">
+              <div>
+                <h2 class="panel-title">Hex + ASCII Inspector</h2>
+                <p class="panel-subtitle mono" id="hex-selection-label">Offset 0x00000000</p>
+              </div>
+              <div class="hex-controls">
+                <input id="hex-offset-input" class="mono input-sm" type="text" value="0x0" placeholder="0x0 or decimal" title="Byte offset (hex 0x... or decimal)" />
+                <select id="hex-length-select" title="Bytes per page">
+                  <option value="256">256 B</option>
+                  <option value="512" selected>512 B</option>
+                  <option value="1024">1 KB</option>
+                  <option value="2048">2 KB</option>
+                </select>
+                <button id="hex-go-btn" class="btn btn-sm btn-primary" type="button">Go</button>
+                <button id="hex-prev-btn" class="btn btn-sm btn-secondary" type="button" title="Previous page">◀</button>
+                <button id="hex-next-btn" class="btn btn-sm btn-secondary" type="button" title="Next page">▶</button>
+              </div>
+            </div>
+            <div class="hex-view-container" id="hex-view-body">
+              <div class="loading-inline">Select a file to inspect bytes…</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 2: IFD & Tag Explorer -->
+      <section id="tab-ifd" class="tab-panel" data-panel="ifd">
+        <div class="panel-card ifd-toolbar-card">
+          <div class="ifd-toolbar">
+            <div class="search-wrap grow">
+              <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+                <circle cx="7" cy="7" r="4.5" />
+                <path d="M10.5 10.5 14 14" stroke-linecap="round" />
+              </svg>
+              <input id="ifd-tag-search" type="search" placeholder="Search tags by name, hex ID (e.g. 0xC61A), decimal ID, or value across all IFDs…" />
+            </div>
+            <div class="btn-group">
+              <button id="btn-ifd-expand-all" class="btn btn-sm btn-secondary" type="button">Expand All</button>
+              <button id="btn-ifd-collapse-all" class="btn btn-sm btn-secondary" type="button">Collapse All</button>
+            </div>
+            <div class="segmented-control" id="ifd-view-toggle">
+              <button class="seg-btn active" data-mode="tags" type="button">IFD Tag Tree</button>
+              <button class="seg-btn" data-mode="xmp" type="button">XMP XML <span id="xmp-badge" class="pill-mini">—</span></button>
+            </div>
+          </div>
+        </div>
+
+        <div id="ifd-tags-view" class="ifd-layout">
+          <aside class="panel-card ifd-sidebar">
+            <div class="panel-header compact">
+              <h2 class="panel-title">IFD Hierarchy</h2>
+            </div>
+            <div id="ifd-nav-tree" class="ifd-nav-tree"></div>
+          </aside>
+          <div class="ifd-content" id="ifd-nodes-container"></div>
+        </div>
+
+        <div id="ifd-xmp-view" class="panel-card hidden">
+          <div class="panel-header compact">
+            <div>
+              <h2 class="panel-title">Embedded XMP Metadata (XML)</h2>
+              <p class="panel-subtitle" id="xmp-meta-info">—</p>
+            </div>
+            <button id="btn-copy-xmp" class="btn btn-sm btn-secondary" type="button">Copy XML</button>
+          </div>
+          <pre id="xmp-code-view" class="xml-viewer"></pre>
+        </div>
+      </section>
+
+      <!-- TAB 3: Previews & Color Calibration -->
+      <section id="tab-calibration" class="tab-panel" data-panel="calibration">
+        <div class="panel-card">
+          <div class="panel-header compact">
+            <div>
+              <h2 class="panel-title">Embedded Previews &amp; Thumbnails <span id="preview-count-badge" class="count-badge">0</span></h2>
+              <p class="panel-subtitle">Direct byte extraction from preview IFDs without re-encoding. Click any preview to inspect in lightbox.</p>
+            </div>
+          </div>
+          <div id="previews-gallery" class="previews-gallery"></div>
+        </div>
+
+        <div class="calib-top-grid">
+          <!-- Photometric & White Balance Card -->
+          <div class="panel-card">
+            <div class="panel-header compact">
+              <div>
+                <h2 class="panel-title">White Balance &amp; Photometry</h2>
+                <p class="panel-subtitle" id="calib-profile-subtitle">—</p>
+              </div>
+              <span id="calib-cct-badge" class="cct-badge">— K</span>
+            </div>
+            <div id="calib-wb-content" class="calib-wb-content"></div>
+          </div>
+
+          <!-- Profile Tone Curve SVG Plot -->
+          <div class="panel-card">
+            <div class="panel-header compact">
+              <div>
+                <h2 class="panel-title">ProfileToneCurve</h2>
+                <p class="panel-subtitle" id="calib-tone-subtitle">DNG camera profile tone mapping response</p>
+              </div>
+            </div>
+            <div id="calib-tone-svg-wrap" class="svg-plot-wrap"></div>
+          </div>
+        </div>
+
+        <!-- 3x3 Color Matrices Grid -->
+        <div class="panel-card">
+          <div class="panel-header compact">
+            <div>
+              <h2 class="panel-title">Color Calibration Matrices (DNG Ch. 6)</h2>
+              <p class="panel-subtitle" id="calib-illuminant-subtitle">Inverse-temperature interpolation and Bradford chromatic adaptation</p>
+            </div>
+          </div>
+          <div id="calib-matrices-grid" class="matrices-grid"></div>
+        </div>
+
+        <!-- Decoded Opcodes -->
+        <div class="panel-card">
+          <div class="panel-header compact">
+            <div>
+              <h2 class="panel-title">DNG Opcode Lists <span id="opcode-total-badge" class="count-badge">0</span></h2>
+              <p class="panel-subtitle">OpcodeList1 (Raw), OpcodeList2 (Post-Linearization), OpcodeList3 (Post-Demosaic)</p>
+            </div>
+          </div>
+          <div id="calib-opcodes-grid" class="opcodes-grid"></div>
+        </div>
+      </section>
+
+      <!-- TAB 4: Raw Sensor Inspector -->
+      <section id="tab-raw" class="tab-panel" data-panel="raw">
+        <div class="raw-workspace">
+          <!-- Left: Interactive Bayer Canvas -->
+          <div class="panel-card raw-canvas-card">
+            <div class="raw-toolbar">
+              <div class="control-cluster">
+                <span class="control-label">View</span>
+                <div class="segmented-control" id="raw-mode-control">
+                  <button class="seg-btn active" data-mode="bayer_color" type="button">Bayer Mosaic</button>
+                  <button class="seg-btn" data-mode="raw_gray" type="button">Raw Gray</button>
+                  <button class="seg-btn" data-mode="channel_r" type="button">R</button>
+                  <button class="seg-btn" data-mode="channel_g1" type="button">G1</button>
+                  <button class="seg-btn" data-mode="channel_g2" type="button">G2</button>
+                  <button class="seg-btn" data-mode="channel_b" type="button">B</button>
+                </div>
+              </div>
+
+              <div class="control-cluster">
+                <span class="control-label">Stretch</span>
+                <select id="raw-stretch-select">
+                  <option value="auto" selected>Auto (p1–p99 + γ)</option>
+                  <option value="gamma">Gamma (2.2)</option>
+                  <option value="linear">Linear</option>
+                </select>
+              </div>
+
+              <div class="control-cluster">
+                <span class="control-label">Zoom</span>
+                <div class="btn-group" id="raw-zoom-presets">
+                  <button class="btn btn-sm btn-secondary" data-zoom="fit" type="button">Fit</button>
+                  <button class="btn btn-sm btn-secondary" data-zoom="1" type="button">1:1</button>
+                  <button class="btn btn-sm btn-secondary" data-zoom="8" type="button">8×</button>
+                  <button class="btn btn-sm btn-secondary" data-zoom="16" type="button">16×</button>
+                </div>
+                <span id="raw-zoom-readout" class="mono zoom-pill">Fit</span>
+              </div>
+
+              <label class="checkbox-inline" title="Show CFA pixel grid and R/G/B labels when zoomed ≥ 8×">
+                <input id="raw-cfa-grid-toggle" type="checkbox" checked />
+                <span>CFA Grid (≥8×)</span>
+              </label>
+            </div>
+
+            <div class="raw-viewport-wrap" id="raw-viewport-wrap">
+              <canvas id="raw-canvas"></canvas>
+              <div id="raw-loading-badge" class="viewport-badge hidden">Decoding sensor…</div>
+              <div id="raw-hud-coords" class="viewport-hud mono">Drag to pan · Scroll to zoom · Hover to probe</div>
+            </div>
+          </div>
+
+          <!-- Right: Live Pixel Probe + 5x5 Matrix -->
+          <aside class="raw-side-col">
+            <div class="panel-card">
+              <div class="panel-header compact">
+                <div>
+                  <h2 class="panel-title">Live Pixel Probe</h2>
+                  <p class="panel-subtitle">Exact untouched CFA digital number (DN)</p>
+                </div>
+                <span id="probe-cfa-pill" class="cfa-pill">—</span>
+              </div>
+              <div id="probe-metrics" class="probe-metrics">
+                <div class="metric-kv"><span>Coords (x, y)</span><strong class="mono" id="probe-xy">—</strong></div>
+                <div class="metric-kv"><span>Raw DN</span><strong class="mono" id="probe-dn">—</strong></div>
+                <div class="metric-kv"><span>Black Level</span><strong class="mono" id="probe-black">—</strong></div>
+                <div class="metric-kv"><span>Black-Subtracted</span><strong class="mono" id="probe-sub">—</strong></div>
+                <div class="metric-kv"><span>Normalized [0..1]</span><strong class="mono" id="probe-norm">—</strong></div>
+              </div>
+              <div class="probe-matrix-section">
+                <div class="section-mini-title">5×5 Sensor Neighborhood (DN)</div>
+                <div id="probe-5x5-grid" class="probe-5x5-grid"></div>
+              </div>
+            </div>
+
+            <div class="panel-card">
+              <div class="panel-header compact">
+                <div>
+                  <h2 class="panel-title">Sensor Info</h2>
+                </div>
+                <span id="raw-decode-ms" class="mono muted-sm">—</span>
+              </div>
+              <div id="raw-sensor-summary" class="kv-compact-list"></div>
+            </div>
+          </aside>
+        </div>
+
+        <!-- Bottom: Interactive Raw Histogram + Channel Stats Table -->
+        <div class="split-two-col raw-bottom">
+          <div class="panel-card">
+            <div class="panel-header compact">
+              <div>
+                <h2 class="panel-title">Raw Sensor Channel Histogram</h2>
+                <p class="panel-subtitle">Sub-channel DN distribution with BlackLevel &amp; WhiteLevel markers</p>
+              </div>
+              <div class="hist-controls">
+                <div class="channel-toggles" id="raw-hist-channels">
+                  <button class="ch-toggle active ch-r" data-ch="R" type="button">R</button>
+                  <button class="ch-toggle active ch-g1" data-ch="G1" type="button">G1</button>
+                  <button class="ch-toggle active ch-g2" data-ch="G2" type="button">G2</button>
+                  <button class="ch-toggle active ch-b" data-ch="B" type="button">B</button>
+                </div>
+                <div class="segmented-control" id="raw-hist-scale">
+                  <button class="seg-btn active" data-scale="log" type="button">Log</button>
+                  <button class="seg-btn" data-scale="linear" type="button">Linear</button>
+                </div>
+              </div>
+            </div>
+            <div class="hist-canvas-wrap">
+              <canvas id="raw-hist-canvas"></canvas>
+            </div>
+          </div>
+
+          <div class="panel-card">
+            <div class="panel-header compact">
+              <div>
+                <h2 class="panel-title">Per-Channel Statistics</h2>
+                <p class="panel-subtitle">Percentiles, black floor, and highlight clipping</p>
+              </div>
+            </div>
+            <div class="table-scroll">
+              <table class="data-table mono" id="raw-stats-table">
+                <thead>
+                  <tr>
+                    <th>Ch</th>
+                    <th>Min</th>
+                    <th>Max</th>
+                    <th>Mean</th>
+                    <th>Std</th>
+                    <th>p1 / p50 / p99</th>
+                    <th>≤Black</th>
+                    <th>Clipped</th>
+                  </tr>
+                </thead>
+                <tbody id="raw-stats-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 5: Conversion Pipeline -->
+      <section id="tab-pipeline" class="tab-panel" data-panel="pipeline">
+        <!-- 5-Stage Interactive Stepper -->
+        <div class="panel-card stepper-card">
+          <div class="pipeline-stepper" id="pipeline-stepper">
+            <button class="step-btn" data-stage="raw_norm" type="button">
+              <span class="step-num">1</span>
+              <span class="step-meta"><strong>Raw Norm</strong><small>Linearize &amp; Black/White</small></span>
+            </button>
+            <span class="step-arrow">→</span>
+            <button class="step-btn" data-stage="white_balance" type="button">
+              <span class="step-num">2</span>
+              <span class="step-meta"><strong>White Balance</strong><small>AsShot / Custom Gains</small></span>
+            </button>
+            <span class="step-arrow">→</span>
+            <button class="step-btn" data-stage="demosaic" type="button">
+              <span class="step-num">3</span>
+              <span class="step-meta"><strong>Demosaic</strong><small>Bayer → Camera RGB</small></span>
+            </button>
+            <span class="step-arrow">→</span>
+            <button class="step-btn" data-stage="color_matrix" type="button">
+              <span class="step-num">4</span>
+              <span class="step-meta"><strong>Color Matrix</strong><small>Camera → Working RGB</small></span>
+            </button>
+            <span class="step-arrow">→</span>
+            <button class="step-btn active" data-stage="final" type="button">
+              <span class="step-num">5</span>
+              <span class="step-meta"><strong>Final</strong><small>Exposure &amp; Tone Curve</small></span>
+            </button>
+          </div>
+        </div>
+
+        <div class="pipeline-workspace">
+          <!-- Left: Controls Sidebar -->
+          <aside class="panel-card pipeline-controls">
+            <div class="panel-header compact">
+              <h2 class="panel-title">Pipeline Parameters</h2>
+              <button id="btn-pipeline-reset" class="btn btn-xs btn-secondary" type="button">Reset</button>
+            </div>
+
+            <div class="form-stack">
+              <div class="form-field">
+                <label for="pipe-demosaic">Demosaic Algorithm</label>
+                <select id="pipe-demosaic">
+                  <option value="malvar" selected>Malvar-He-Cutler 5×5 (Sharp)</option>
+                  <option value="bilinear">Bilinear 3×3 (Educational)</option>
+                  <option value="half">Half-Res 2×2 (Ultra-Fast)</option>
+                </select>
+              </div>
+
+              <div class="form-field">
+                <label for="pipe-wb-mode">White Balance</label>
+                <select id="pipe-wb-mode">
+                  <option value="as_shot" selected>As Shot (DNG Neutral)</option>
+                  <option value="none">None (Unity 1, 1, 1)</option>
+                  <option value="custom">Custom R / B Multipliers</option>
+                </select>
+              </div>
+
+              <div id="pipe-custom-wb-box" class="sub-box hidden">
+                <div class="slider-field">
+                  <div class="slider-head">
+                    <label for="pipe-wb-r">Red Gain</label>
+                    <span class="mono" id="pipe-wb-r-val">1.00</span>
+                  </div>
+                  <input id="pipe-wb-r" type="range" min="0.4" max="3.5" step="0.02" value="1.0" />
+                </div>
+                <div class="slider-field">
+                  <div class="slider-head">
+                    <label for="pipe-wb-b">Blue Gain</label>
+                    <span class="mono" id="pipe-wb-b-val">1.00</span>
+                  </div>
+                  <input id="pipe-wb-b" type="range" min="0.4" max="3.5" step="0.02" value="1.0" />
+                </div>
+              </div>
+
+              <div class="slider-field">
+                <div class="slider-head">
+                  <label for="pipe-ev">Exposure Compensation</label>
+                  <span class="mono" id="pipe-ev-val">+0.00 EV</span>
+                </div>
+                <input id="pipe-ev" type="range" min="-3.0" max="3.0" step="0.1" value="0.0" />
+              </div>
+
+              <label class="checkbox-inline">
+                <input id="pipe-baseline-ev" type="checkbox" checked />
+                <span>Apply DNG BaselineExposure</span>
+              </label>
+
+              <label class="checkbox-inline">
+                <input id="pipe-apply-crop" type="checkbox" checked />
+                <span>Apply DefaultCrop</span>
+              </label>
+
+              <div class="form-field">
+                <label for="pipe-colorspace">Output Color Space</label>
+                <select id="pipe-colorspace">
+                  <option value="srgb" selected>sRGB (Rec.709 Primaries)</option>
+                  <option value="display_p3">Display P3 (Wide Gamut)</option>
+                  <option value="camera_raw">Camera Raw (No Matrix)</option>
+                </select>
+              </div>
+
+              <div class="form-field">
+                <label for="pipe-tone">Tone Curve / OETF</label>
+                <select id="pipe-tone">
+                  <option value="srgb" selected>sRGB OETF (Standard)</option>
+                  <option value="filmic">Filmic Shoulder (ACES-like)</option>
+                  <option value="profile">DNG ProfileToneCurve</option>
+                  <option value="linear">Linear (No Gamma)</option>
+                </select>
+              </div>
+
+              <div class="form-field">
+                <label for="pipe-preview-dim">Interactive Preview Size</label>
+                <select id="pipe-preview-dim">
+                  <option value="900">900 px (Fast)</option>
+                  <option value="1400" selected>1400 px (Balanced)</option>
+                  <option value="2048">2048 px (High Detail)</option>
+                </select>
+              </div>
+
+              <div class="divider"></div>
+
+              <div class="form-field">
+                <label for="pipe-compare-mode">Split-Screen Compare Against</label>
+                <select id="pipe-compare-mode">
+                  <option value="none" selected>Single View (Pure-Julia)</option>
+                  <option value="libraw">LibRaw Reference Render</option>
+                  <option value="embedded">Embedded Full-Res JPEG</option>
+                </select>
+              </div>
+
+              <button id="btn-open-export" class="btn btn-primary btn-block" type="button">
+                Export Full-Resolution Image…
+              </button>
+            </div>
+          </aside>
+
+          <!-- Right: Preview Stage, Split Comparison, Timings & Output Histogram -->
+          <div class="pipeline-main-col">
+            <div class="panel-card pipeline-preview-card">
+              <div class="panel-header compact">
+                <div>
+                  <h2 class="panel-title">Pipeline Output <span id="pipe-res-badge" class="mono muted-sm">—</span></h2>
+                </div>
+                <div class="timing-summary-pill">
+                  <span>Julia Pipeline:</span>
+                  <strong class="mono" id="pipe-total-ms">— ms</strong>
+                </div>
+              </div>
+
+              <!-- Image & Interactive Split-Screen Comparison Container -->
+              <div class="compare-stage" id="pipe-compare-stage">
+                <div class="compare-inner" id="pipe-compare-inner">
+                  <img id="pipe-img-primary" class="compare-img" alt="Pure-Julia pipeline output" />
+                  <div class="compare-overlay hidden" id="pipe-compare-overlay">
+                    <img id="pipe-img-secondary" class="compare-img" alt="Comparison reference" />
+                  </div>
+                  <div class="compare-divider hidden" id="pipe-compare-divider">
+                    <div class="compare-handle" title="Drag to compare">⇄</div>
+                  </div>
+                  <span class="compare-tag left hidden" id="pipe-label-left">Reference</span>
+                  <span class="compare-tag right hidden" id="pipe-label-right">Pure-Julia</span>
+                </div>
+                <div id="pipe-loading-badge" class="viewport-badge hidden">Running Julia pipeline…</div>
+              </div>
+
+              <!-- Per-stage Timing Bar -->
+              <div class="timing-bar-section">
+                <div class="timing-bar-track" id="pipe-timing-bar"></div>
+                <div class="timing-legend" id="pipe-timing-legend"></div>
+              </div>
+            </div>
+
+            <!-- Output RGB Histogram -->
+            <div class="panel-card">
+              <div class="panel-header compact">
+                <div>
+                  <h2 class="panel-title">Output RGB Histogram</h2>
+                  <p class="panel-subtitle">256-bin distribution of rendered RGB output</p>
+                </div>
+                <div class="segmented-control" id="pipe-hist-scale">
+                  <button class="seg-btn active" data-scale="linear" type="button">Linear</button>
+                  <button class="seg-btn" data-scale="log" type="button">Log</button>
+                </div>
+              </div>
+              <div class="hist-canvas-wrap compact">
+                <canvas id="pipe-hist-canvas"></canvas>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Modal: Open External Local DNG Path -->
+  <div id="modal-open-path" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-open-title">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h3 id="modal-open-title">Open Local DNG File</h3>
+        <button class="btn-close" data-close-modal="modal-open-path" type="button" aria-label="Close">×</button>
+      </div>
+      <form id="form-open-path" class="modal-body">
+        <p class="modal-hint">Enter an absolute path (or path relative to the workspace root) to any local <code>.DNG</code> file on this machine.</p>
+        <input id="input-open-path" class="mono" type="text" placeholder="/path/to/photo.DNG" required autocomplete="off" />
+        <div id="open-path-error" class="inline-error hidden"></div>
+        <div class="modal-footer">
+          <button class="btn btn-secondary" data-close-modal="modal-open-path" type="button">Cancel</button>
+          <button class="btn btn-primary" type="submit">Open DNG</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Full-Resolution Export -->
+  <div id="modal-export" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-export-title">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h3 id="modal-export-title">Export Full-Resolution Image</h3>
+        <button class="btn-close" data-close-modal="modal-export" type="button" aria-label="Close">×</button>
+      </div>
+      <form id="form-export" class="modal-body">
+        <div class="form-grid-2">
+          <div class="form-field">
+            <label for="export-engine">Conversion Engine</label>
+            <select id="export-engine">
+              <option value="julia" selected>Pure-Julia Pipeline</option>
+              <option value="libraw">LibRaw Reference</option>
+            </select>
+          </div>
+          <div class="form-field">
+            <label for="export-format">Output Format</label>
+            <select id="export-format">
+              <option value="tiff" selected>TIFF (16-bit Archival)</option>
+              <option value="png">PNG (Lossless)</option>
+              <option value="jpeg">JPEG (Web / Share)</option>
+            </select>
+          </div>
+          <div class="form-field" id="export-bits-field">
+            <label for="export-bits">Bit Depth</label>
+            <select id="export-bits">
+              <option value="16" selected>16-bit per channel</option>
+              <option value="8">8-bit per channel</option>
+            </select>
+          </div>
+          <div class="form-field hidden" id="export-quality-field">
+            <label for="export-quality">JPEG Quality (<span id="export-quality-val">92</span>)</label>
+            <input id="export-quality" type="range" min="50" max="100" step="1" value="92" />
+          </div>
+        </div>
+        <div class="form-field">
+          <label for="export-out-path">Output Path <span class="muted-sm">(leave blank for default <code>exports/</code> folder)</span></label>
+          <input id="export-out-path" class="mono" type="text" placeholder="Auto: exports/<name>_<engine>_<demosaic>.<ext>" />
+        </div>
+        <div id="export-result-box" class="export-result hidden"></div>
+        <div id="export-error-box" class="inline-error hidden"></div>
+        <div class="modal-footer">
+          <button class="btn btn-secondary" data-close-modal="modal-export" type="button">Close</button>
+          <button id="btn-run-export" class="btn btn-primary" type="submit">Run Full-Res Export</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Preview Lightbox -->
+  <div id="modal-lightbox" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Preview lightbox">
+    <div class="lightbox-dialog">
+      <div class="lightbox-bar">
+        <div id="lightbox-caption" class="mono"></div>
+        <div class="btn-group">
+          <a id="lightbox-download" class="btn btn-sm btn-secondary" download>Download JPEG</a>
+          <button class="btn btn-sm btn-secondary" data-close-modal="modal-lightbox" type="button">Close (Esc)</button>
+        </div>
+      </div>
+      <div class="lightbox-img-wrap">
+        <img id="lightbox-img" alt="Embedded DNG Preview" />
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Stack -->
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>
