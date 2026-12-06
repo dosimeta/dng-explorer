@@ -178,3 +178,9 @@ julia -t auto --project=. -e 'using Pkg; Pkg.test()'
 ```
 
 See [API_CONTRACT.md](API_CONTRACT.md) for the complete HTTP JSON/binary schema and Julia function signatures.
+
+---
+
+## License
+
+This project is licensed under the [MIT License](LICENSE).
