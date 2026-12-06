@@ -29,6 +29,7 @@ const rawState = {
 
   // Dragging & probing
   dragging: false,
+  minimapDragging: false,
   dragStartX: 0,
   dragStartY: 0,
   dragStartViewX: 0,
@@ -36,6 +37,7 @@ const rawState = {
   lastProbeTs: 0,
   hoverSensorX: -1,
   hoverSensorY: -1,
+  minimapKey: null,
 
   // Histogram display state
   histScale: "log",
@@ -121,6 +123,63 @@ function updateZoomReadout() {
   }
 }
 
+function refreshRawMinimapImage() {
+  const img = document.getElementById("raw-minimap-img");
+  if (!img || !rawState.fileId) return;
+  const key = `${rawState.fileId}::${rawState.mode}::${rawState.stretch}`;
+  if (rawState.minimapKey === key) return;
+  rawState.minimapKey = key;
+  img.src =
+    `/api/dng/raw/view?file=${encodeURIComponent(rawState.fileId)}` +
+    `&mode=${encodeURIComponent(rawState.mode)}` +
+    `&stretch=${encodeURIComponent(rawState.stretch)}` +
+    `&out_w=320`;
+}
+
+function updateRawMinimap() {
+  const minimap = document.getElementById("raw-minimap");
+  const box = document.getElementById("raw-minimap-box");
+  if (!minimap || !box) return;
+
+  if (!rawState.fileId || !rawState.sensorW || !rawState.sensorH) {
+    minimap.classList.add("hidden");
+    return;
+  }
+
+  const { w, h } = getCanvasSize();
+  const visW = w / rawState.zoom;
+  const visH = h / rawState.zoom;
+  const zoomedIn = visW < rawState.sensorW * 0.96 || visH < rawState.sensorH * 0.96;
+
+  if (!zoomedIn) {
+    minimap.classList.add("hidden");
+    return;
+  }
+
+  refreshRawMinimapImage();
+  minimap.classList.remove("hidden");
+
+  const vx0 = Math.max(0, Math.min(rawState.sensorW, rawState.viewX));
+  const vy0 = Math.max(0, Math.min(rawState.sensorH, rawState.viewY));
+  const vx1 = Math.max(0, Math.min(rawState.sensorW, rawState.viewX + visW));
+  const vy1 = Math.max(0, Math.min(rawState.sensorH, rawState.viewY + visH));
+
+  const trueWPct = ((vx1 - vx0) / rawState.sensorW) * 100;
+  const trueHPct = ((vy1 - vy0) / rawState.sensorH) * 100;
+  const cxPct = (((vx0 + vx1) / 2) / rawState.sensorW) * 100;
+  const cyPct = (((vy0 + vy1) / 2) / rawState.sensorH) * 100;
+
+  const boxW = Math.min(100, Math.max(5, trueWPct));
+  const boxH = Math.min(100, Math.max(5, trueHPct));
+  const leftPct = Math.max(0, Math.min(100 - boxW, cxPct - boxW / 2));
+  const topPct = Math.max(0, Math.min(100 - boxH, cyPct - boxH / 2));
+
+  box.style.left = `${leftPct.toFixed(2)}%`;
+  box.style.top = `${topPct.toFixed(2)}%`;
+  box.style.width = `${boxW.toFixed(2)}%`;
+  box.style.height = `${boxH.toFixed(2)}%`;
+}
+
 function drawCanvas() {
   const canvas = document.getElementById("raw-canvas");
   if (!canvas) return;
@@ -204,6 +263,8 @@ function drawCanvas() {
     ctx.lineWidth = 1.8;
     ctx.strokeRect(hx, hy, rawState.zoom, rawState.zoom);
   }
+
+  updateRawMinimap();
 }
 
 async function fetchViewportImage() {
@@ -383,6 +444,7 @@ export function initRawViewer() {
       document.querySelectorAll("#raw-mode-control .seg-btn").forEach((b) => b.classList.remove("active"));
       btn.classList.add("active");
       rawState.mode = btn.dataset.mode;
+      refreshRawMinimapImage();
       fetchViewportImage();
     });
   });
@@ -390,6 +452,7 @@ export function initRawViewer() {
   // Stretch selector
   document.getElementById("raw-stretch-select").addEventListener("change", (e) => {
     rawState.stretch = e.target.value;
+    refreshRawMinimapImage();
     fetchViewportImage();
   });
 
@@ -427,6 +490,33 @@ export function initRawViewer() {
     { passive: false }
   );
 
+  // Minimap click & drag navigation
+  const minimap = document.getElementById("raw-minimap");
+  const minimapImg = document.getElementById("raw-minimap-img");
+  const panRawMinimapToClient = (clientX, clientY) => {
+    if (!minimapImg || !rawState.sensorW || !rawState.sensorH) return;
+    const rect = minimapImg.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const u = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    const v = Math.max(0, Math.min(1, (clientY - rect.top) / rect.height));
+    const { w, h } = getCanvasSize();
+    rawState.viewX = u * rawState.sensorW - (w / rawState.zoom) / 2;
+    rawState.viewY = v * rawState.sensorH - (h / rawState.zoom) / 2;
+    clampView();
+    drawCanvas();
+  };
+
+  if (minimap) {
+    minimap.addEventListener("mousedown", (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+      rawState.minimapDragging = true;
+      panRawMinimapToClient(e.clientX, e.clientY);
+      scheduleViewportFetch();
+    });
+  }
+
   // Pan drag + hover pixel probe
   canvas.addEventListener("mousedown", (e) => {
     if (e.button !== 0) return;
@@ -439,6 +529,12 @@ export function initRawViewer() {
   });
 
   window.addEventListener("mousemove", (e) => {
+    if (rawState.minimapDragging) {
+      panRawMinimapToClient(e.clientX, e.clientY);
+      scheduleViewportFetch();
+      return;
+    }
+
     if (rawState.dragging) {
       const dx = e.clientX - rawState.dragStartX;
       const dy = e.clientY - rawState.dragStartY;
@@ -446,6 +542,10 @@ export function initRawViewer() {
       rawState.viewY = rawState.dragStartViewY - dy / rawState.zoom;
       clampView();
       drawCanvas();
+      return;
+    }
+
+    if (e.target && typeof e.target.closest === "function" && e.target.closest("#raw-minimap")) {
       return;
     }
 
@@ -472,6 +572,10 @@ export function initRawViewer() {
   });
 
   window.addEventListener("mouseup", () => {
+    if (rawState.minimapDragging) {
+      rawState.minimapDragging = false;
+      fetchViewportImage();
+    }
     if (rawState.dragging) {
       rawState.dragging = false;
       wrap.classList.remove("dragging");
@@ -534,8 +638,10 @@ export async function loadRawTab(fileId, fileCache) {
   redrawHistogram();
 
   if (isNewFile || !rawState.img) {
+    rawState.minimapKey = null;
     fitToViewport();
     drawCanvas();
+    refreshRawMinimapImage();
     await fetchViewportImage();
     // Initial center pixel probe
     const cx = Math.floor(rawState.sensorW / 2);

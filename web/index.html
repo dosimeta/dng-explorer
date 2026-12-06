@@ -335,6 +335,10 @@
 
             <div class="raw-viewport-wrap" id="raw-viewport-wrap">
               <canvas id="raw-canvas"></canvas>
+              <div id="raw-minimap" class="pipe-minimap hidden" title="Click or drag to pan sensor view">
+                <img id="raw-minimap-img" alt="Sensor overview navigator" draggable="false" />
+                <div id="raw-minimap-box" class="pipe-minimap-box"></div>
+              </div>
               <div id="raw-loading-badge" class="viewport-badge hidden">Decoding sensor…</div>
               <div id="raw-hud-coords" class="viewport-hud mono">Drag to pan · Scroll to zoom · Hover to probe</div>
             </div>
