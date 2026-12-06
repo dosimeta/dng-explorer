@@ -916,6 +916,272 @@ function _downsample_rgb_f32(img::Array{Float32, 3}, max_dim::Int)::Array{Float3
     return out
 end
 
+function _compute_stage1_crop(
+    sensor_w::Int,
+    sensor_h::Int,
+    calib::ColorCalibration,
+    apply_crop::Bool,
+)::Tuple{Int, Int, Int, Int, Bool}
+    if apply_crop && calib.default_crop_size !== nothing
+        ox_f, oy_f = calib.default_crop_origin
+        cw_f, ch_f = calib.default_crop_size
+        if cw_f >= 2.0 && ch_f >= 2.0
+            rx0 = clamp(ceil(Int, ox_f), 0, max(0, sensor_w - 2))
+            if isodd(rx0) && rx0 + 1 <= sensor_w - 2
+                rx0 += 1
+            else
+                rx0 = rx0 & ~1
+            end
+            ry0 = clamp(ceil(Int, oy_f), 0, max(0, sensor_h - 2))
+            if isodd(ry0) && ry0 + 1 <= sensor_h - 2
+                ry0 += 1
+            else
+                ry0 = ry0 & ~1
+            end
+            x_end = clamp(floor(Int, ox_f + cw_f), rx0 + 2, sensor_w)
+            y_end = clamp(floor(Int, oy_f + ch_f), ry0 + 2, sensor_h)
+            rw0 = max(2, (x_end - rx0) & ~1)
+            rh0 = max(2, (y_end - ry0) & ~1)
+            return (rx0, ry0, rw0, rh0, true)
+        end
+    end
+    return (0, 0, sensor_w, sensor_h, false)
+end
+
+@inline function _fwd_orient_point(x::Int, y::Int, w::Int, h::Int, orientation::Int)::Tuple{Int, Int}
+    if orientation == 2
+        return (w - 1 - x, y)
+    elseif orientation == 3
+        return (w - 1 - x, h - 1 - y)
+    elseif orientation == 4
+        return (x, h - 1 - y)
+    elseif orientation == 5
+        return (y, x)
+    elseif orientation == 6
+        return (h - 1 - y, x)
+    elseif orientation == 7
+        return (h - 1 - y, w - 1 - x)
+    elseif orientation == 8
+        return (y, w - 1 - x)
+    end
+    return (x, y)
+end
+
+@inline function _inv_orient_point(ux::Int, uy::Int, w::Int, h::Int, orientation::Int)::Tuple{Int, Int}
+    if orientation == 2
+        return (w - 1 - ux, uy)
+    elseif orientation == 3
+        return (w - 1 - ux, h - 1 - uy)
+    elseif orientation == 4
+        return (ux, h - 1 - uy)
+    elseif orientation == 5
+        return (uy, ux)
+    elseif orientation == 6
+        return (uy, h - 1 - ux)
+    elseif orientation == 7
+        return (w - 1 - uy, h - 1 - ux)
+    elseif orientation == 8
+        return (w - 1 - uy, ux)
+    end
+    return (ux, uy)
+end
+
+function _fwd_orient_rect(rx::Int, ry::Int, rw::Int, rh::Int, w::Int, h::Int, orientation::Int)::NTuple{4, Int}
+    x0, y0 = _fwd_orient_point(rx, ry, w, h, orientation)
+    x1, y1 = _fwd_orient_point(rx + rw - 1, ry + rh - 1, w, h, orientation)
+    ux0 = min(x0, x1)
+    uy0 = min(y0, y1)
+    return (ux0, uy0, abs(x1 - x0) + 1, abs(y1 - y0) + 1)
+end
+
+function _inv_orient_rect(ux::Int, uy::Int, uw::Int, uh::Int, w::Int, h::Int, orientation::Int)::NTuple{4, Int}
+    x0, y0 = _inv_orient_point(ux, uy, w, h, orientation)
+    x1, y1 = _inv_orient_point(ux + uw - 1, uy + uh - 1, w, h, orientation)
+    rx0 = min(x0, x1)
+    ry0 = min(y0, y1)
+    return (rx0, ry0, abs(x1 - x0) + 1, abs(y1 - y0) + 1)
+end
+
+function _full_upright_frame(
+    sensor_w::Int,
+    sensor_h::Int,
+    calib::ColorCalibration,
+    apply_crop::Bool,
+)
+    base_rx0, base_ry0, base_rw, base_rh, _ = _compute_stage1_crop(sensor_w, sensor_h, calib, apply_crop)
+    orient = calib.orientation
+    crop_ux0, crop_uy0, full_w, full_h = _fwd_orient_rect(base_rx0, base_ry0, base_rw, base_rh, sensor_w, sensor_h, orient)
+    return (
+        base_rx0 = base_rx0,
+        base_ry0 = base_ry0,
+        base_rw = base_rw,
+        base_rh = base_rh,
+        crop_ux0 = crop_ux0,
+        crop_uy0 = crop_uy0,
+        full_w = full_w,
+        full_h = full_h,
+    )
+end
+
+function _upscale_2x_nearest(img::Array{Float32, 3}, target_h::Int, target_w::Int)::Array{Float32, 3}
+    sh, sw, _ = size(img)
+    out = Array{Float32, 3}(undef, target_h, target_w, 3)
+    Threads.@threads for c in 1:target_w
+        sc = clamp((c + 1) >> 1, 1, sw)
+        @inbounds for r in 1:target_h
+            sr = clamp((r + 1) >> 1, 1, sh)
+            out[r, c, 1] = img[sr, sc, 1]
+            out[r, c, 2] = img[sr, sc, 2]
+            out[r, c, 3] = img[sr, sc, 3]
+        end
+    end
+    return out
+end
+
+"""
+    render_pipeline_roi(raw::RawSensorData, calib::ColorCalibration, params::PipelineParams, roi::NTuple{4, Int}) -> PipelineResult
+
+Renders a true native 1:1 sensor region-of-interest `roi = (ux, uy, uw, uh)` specified in
+0-based upright output coordinates (accounting for `params.apply_crop` and `calib.orientation`).
+Adds a 6-pixel even-aligned border margin prior to demosaicing and trims after orientation so
+5x5 Malvar-He-Cutler kernels have zero edge artifacts.
+"""
+function render_pipeline_roi(
+    raw::RawSensorData,
+    calib::ColorCalibration,
+    params::PipelineParams,
+    roi::NTuple{4, Int},
+)::PipelineResult
+    sensor_h, sensor_w = size(raw.raw)
+    frame = _full_upright_frame(sensor_w, sensor_h, calib, params.apply_crop)
+
+    ux = clamp(roi[1], 0, max(0, frame.full_w - 1))
+    uy = clamp(roi[2], 0, max(0, frame.full_h - 1))
+    uw = clamp(roi[3], 2, max(2, frame.full_w - ux))
+    uh = clamp(roi[4], 2, max(2, frame.full_h - uy))
+
+    # Map upright ROI back into raw sensor coordinates relative to base crop box
+    rel_sx0, rel_sy0, sw, sh = _inv_orient_rect(ux, uy, uw, uh, frame.base_rw, frame.base_rh, calib.orientation)
+    sx0 = frame.base_rx0 + rel_sx0
+    sy0 = frame.base_ry0 + rel_sy0
+
+    # Even-aligned 6px margin strictly inside valid crop box (protects 5x5 Malvar & avoids junk borders)
+    pad = 6
+    max_x = frame.base_rx0 + frame.base_rw
+    max_y = frame.base_ry0 + frame.base_rh
+    px0 = max(frame.base_rx0, (sx0 - pad) & ~1)
+    py0 = max(frame.base_ry0, (sy0 - pad) & ~1)
+    px1 = min(max_x, (sx0 + sw + pad + 1) & ~1)
+    py1 = min(max_y, (sy0 + sh + pad + 1) & ~1)
+    pw = max(2, (px1 - px0) & ~1)
+    ph = max(2, (py1 - py0) & ~1)
+
+    roi_params = PipelineParams(
+        stage = params.stage,
+        demosaic = params.demosaic,
+        wb_mode = params.wb_mode,
+        wb_gains = params.wb_gains,
+        exposure_ev = params.exposure_ev,
+        apply_baseline_exposure = params.apply_baseline_exposure,
+        color_space = params.color_space,
+        tone_curve = params.tone_curve,
+        apply_crop = false,
+        preview_max_dim = 0,
+        crop_rect = (px0, py0, pw, ph),
+    )
+
+    t0 = time_ns()
+    res = run_pipeline(raw, calib, roi_params)
+    img = res.image
+
+    # Keep :half demosaic at matching 1:1 sensor footprint (2x2 superpixel blocks) for exact split/diff alignment
+    if params.demosaic === :half && params.stage in (:demosaic, :color_matrix, :final)
+        img = _upscale_2x_nearest(img, ph, pw)
+    end
+
+    if calib.orientation in 2:8
+        img = _apply_orientation(img, calib.orientation)
+    end
+
+    # Trim padding back to exact requested upright ROI
+    img_h, img_w, _ = size(img)
+    trim_ux, trim_uy, trim_uw, trim_uh = _fwd_orient_rect(sx0 - px0, sy0 - py0, sw, sh, pw, ph, calib.orientation)
+    r1 = clamp(trim_uy + 1, 1, img_h)
+    r2 = clamp(trim_uy + trim_uh, r1, img_h)
+    c1 = clamp(trim_ux + 1, 1, img_w)
+    c2 = clamp(trim_ux + trim_uw, c1, img_w)
+    out_img = copy(@view img[r1:r2, c1:c2, :])
+
+    hr, hg, hb = _compute_rgb_histograms(out_img)
+    total_ms = (time_ns() - t0) / 1.0e6
+    return PipelineResult(out_img, size(out_img, 2), size(out_img, 1), res.stage, res.demosaic, res.timings_ms, total_ms, hr, hg, hb)
+end
+
+function _slice_libraw_to_result(
+    ref::Array{T, 3},
+    raw::RawSensorData,
+    calib::ColorCalibration,
+    params::PipelineParams,
+    roi::Union{NTuple{4, Int}, Nothing},
+    libraw_ms::Float64,
+)::PipelineResult where {T<:Unsigned}
+    t0 = time_ns()
+    sensor_h, sensor_w = size(raw.raw)
+    frame = _full_upright_frame(sensor_w, sensor_h, calib, params.apply_crop)
+    ref_h, ref_w, _ = size(ref)
+    inv_max = T === UInt16 ? (1.0f0 / 65535.0f0) : (1.0f0 / 255.0f0)
+
+    if roi !== nothing
+        ux = clamp(roi[1], 0, max(0, frame.full_w - 1))
+        uy = clamp(roi[2], 0, max(0, frame.full_h - 1))
+        uw = clamp(roi[3], 2, max(2, frame.full_w - ux))
+        uh = clamp(roi[4], 2, max(2, frame.full_h - uy))
+        c1 = clamp(frame.crop_ux0 + ux + 1, 1, ref_w)
+        c2 = clamp(frame.crop_ux0 + ux + uw, c1, ref_w)
+        r1 = clamp(frame.crop_uy0 + uy + 1, 1, ref_h)
+        r2 = clamp(frame.crop_uy0 + uy + uh, r1, ref_h)
+        sub_h = r2 - r1 + 1
+        sub_w = c2 - c1 + 1
+        img = Array{Float32, 3}(undef, sub_h, sub_w, 3)
+        Threads.@threads for c in 1:sub_w
+            sc = c1 + c - 1
+            @inbounds for r in 1:sub_h
+                sr = r1 + r - 1
+                img[r, c, 1] = Float32(ref[sr, sc, 1]) * inv_max
+                img[r, c, 2] = Float32(ref[sr, sc, 2]) * inv_max
+                img[r, c, 3] = Float32(ref[sr, sc, 3]) * inv_max
+            end
+        end
+    else
+        # Apply oriented DefaultCrop to full-frame LibRaw so Fit mode aligns pixel-for-pixel with Pure-Julia
+        c1 = clamp(frame.crop_ux0 + 1, 1, ref_w)
+        c2 = clamp(frame.crop_ux0 + frame.full_w, c1, ref_w)
+        r1 = clamp(frame.crop_uy0 + 1, 1, ref_h)
+        r2 = clamp(frame.crop_uy0 + frame.full_h, r1, ref_h)
+        sub_h = r2 - r1 + 1
+        sub_w = c2 - c1 + 1
+        img_full = Array{Float32, 3}(undef, sub_h, sub_w, 3)
+        Threads.@threads for c in 1:sub_w
+            sc = c1 + c - 1
+            @inbounds for r in 1:sub_h
+                sr = r1 + r - 1
+                img_full[r, c, 1] = Float32(ref[sr, sc, 1]) * inv_max
+                img_full[r, c, 2] = Float32(ref[sr, sc, 2]) * inv_max
+                img_full[r, c, 3] = Float32(ref[sr, sc, 3]) * inv_max
+            end
+        end
+        img = params.preview_max_dim > 0 ? _downsample_rgb_f32(img_full, params.preview_max_dim) : img_full
+    end
+
+    slice_ms = (time_ns() - t0) / 1.0e6
+    timings = Pair{String, Float64}[
+        "libraw_dcraw_process" => libraw_ms,
+        "slice_float32" => slice_ms,
+    ]
+    hr, hg, hb = _compute_rgb_histograms(img)
+    return PipelineResult(img, size(img, 2), size(img, 1), :final, :libraw, timings, libraw_ms + slice_ms, hr, hg, hb)
+end
+
 function _ref_to_f32(ref::Array{T, 3}, inv_max::Float32)::Array{Float32, 3} where {T<:Unsigned}
     h, w, _ = size(ref)
     out = Array{Float32, 3}(undef, h, w, 3)

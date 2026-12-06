@@ -686,6 +686,31 @@ end
                 verify_png_bytes(base64decode(b64_part))
                 @test length(j_pipe["histogram"]["r"]) == 256
                 @test !isempty(j_pipe["timings"])
+                @test j_pipe["full_width"] == 5976 && j_pipe["full_height"] == 3992
+            end
+
+            # POST /api/dng/pipeline/render native 1:1 upright ROI on rotated Q3 (Orientation=8)
+            for (eng, dm) in (("julia", "malvar"), ("julia", "bilinear"), ("julia", "half"), ("libraw", "malvar"))
+                roi_payload = JSON.json(Dict(
+                    "file" => "q3/Q1002754.DNG",
+                    "engine" => eng,
+                    "stage" => "final",
+                    "demosaic" => dm,
+                    "roi" => Dict("x" => 2900, "y" => 4500, "w" => 320, "h" => 240),
+                ))
+                r_roi = HTTP.post(
+                    "$base/api/dng/pipeline/render",
+                    ["Content-Type" => "application/json"],
+                    roi_payload;
+                    status_exception=false,
+                )
+                @test r_roi.status == 200
+                j_roi = JSON.parse(String(r_roi.body))
+                @test j_roi["full_width"] == 6336 && j_roi["full_height"] == 9520
+                @test j_roi["width"] == 320 && j_roi["height"] == 240
+                @test j_roi["roi"]["x"] == 2900 && j_roi["roi"]["y"] == 4500
+                b64_roi = split(j_roi["image_data_url"], ","; limit=2)[2]
+                verify_png_bytes(base64decode(b64_roi))
             end
 
             # POST /api/dng/export to temporary directory

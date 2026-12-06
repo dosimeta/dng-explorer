@@ -865,6 +865,24 @@ function _parse_pipeline_params(body::AbstractDict; default_preview_max_dim::Int
     )
 end
 
+function _parse_upright_roi(body::AbstractDict)::Union{NTuple{4, Int}, Nothing}
+    raw_roi = get(body, "roi", nothing)
+    if raw_roi isa AbstractDict
+        rx = round(Int, Float64(get(raw_roi, "x", 0)))
+        ry = round(Int, Float64(get(raw_roi, "y", 0)))
+        rw = round(Int, Float64(get(raw_roi, "w", 0)))
+        rh = round(Int, Float64(get(raw_roi, "h", 0)))
+        (rw >= 2 && rh >= 2) && return (rx, ry, rw, rh)
+    elseif raw_roi isa AbstractVector && length(raw_roi) == 4
+        rx = round(Int, Float64(raw_roi[1]))
+        ry = round(Int, Float64(raw_roi[2]))
+        rw = round(Int, Float64(raw_roi[3]))
+        rh = round(Int, Float64(raw_roi[4]))
+        (rw >= 2 && rh >= 2) && return (rx, ry, rw, rh)
+    end
+    return nothing
+end
+
 function _handle_pipeline_render(state::ServerState, req::HTTP.Request)
     body = _parse_json_body(req)
     file_param = string(get(body, "file", ""))
@@ -874,17 +892,40 @@ function _handle_pipeline_render(state::ServerState, req::HTTP.Request)
     engine in _VALID_ENGINES || throw(ServerError(400, "Invalid engine: $engine"))
 
     params = _parse_pipeline_params(body; default_preview_max_dim=1400, force_full_res=false)
+    roi = _parse_upright_roi(body)
 
-    res = if engine == :julia
-        doc = _get_doc(state, path)
-        calib = _get_calib(state, path, doc)
-        raw = decode_raw(path)
-        run_pipeline(raw, calib, params)
+    doc = _get_doc(state, path)
+    calib = _get_calib(state, path, doc)
+    raw = decode_raw(path)
+    frame = _full_upright_frame(raw.width, raw.height, calib, params.apply_crop)
+
+    # Clamp ROI cleanly in upright full-image coordinates when requested
+    clamped_roi = if roi !== nothing
+        ux = clamp(roi[1], 0, max(0, frame.full_w - 2))
+        uy = clamp(roi[2], 0, max(0, frame.full_h - 2))
+        uw = clamp(roi[3], 2, min(2048, frame.full_w - ux))
+        uh = clamp(roi[4], 2, min(2048, frame.full_h - uy))
+        (ux, uy, uw, uh)
     else
-        convert_dng(path; params=params, engine=:libraw, output_bps=8)
+        nothing
     end
 
-    img_out = if params.preview_max_dim > 0 && max(size(res.image, 1), size(res.image, 2)) > params.preview_max_dim
+    res = if engine == :julia
+        if clamped_roi !== nothing
+            render_pipeline_roi(raw, calib, params, clamped_roi)
+        else
+            run_pipeline(raw, calib, params)
+        end
+    else
+        use_cam_wb = (params.wb_mode !== :none)
+        out_color = params.color_space === :camera_raw ? 0 : 1
+        t_lr = time_ns()
+        ref = render_libraw_reference(path; output_bps=8, use_camera_wb=use_cam_wb, output_color=out_color, use_cache=true)
+        libraw_ms = (time_ns() - t_lr) / 1.0e6
+        _slice_libraw_to_result(ref, raw, calib, params, clamped_roi, libraw_ms)
+    end
+
+    img_out = if clamped_roi === nothing && params.preview_max_dim > 0 && max(size(res.image, 1), size(res.image, 2)) > params.preview_max_dim
         _downsample_rgb_f32(res.image, params.preview_max_dim)
     else
         res.image
@@ -901,6 +942,14 @@ function _handle_pipeline_render(state::ServerState, req::HTTP.Request)
     return _json_response(Dict{String, Any}(
         "width" => size(img_out, 2),
         "height" => size(img_out, 1),
+        "full_width" => frame.full_w,
+        "full_height" => frame.full_h,
+        "roi" => clamped_roi === nothing ? nothing : Dict{String, Any}(
+            "x" => clamped_roi[1],
+            "y" => clamped_roi[2],
+            "w" => clamped_roi[3],
+            "h" => clamped_roi[4],
+        ),
         "engine" => String(engine),
         "stage" => String(res.stage),
         "demosaic" => String(res.demosaic),

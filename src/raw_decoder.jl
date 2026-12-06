@@ -3,6 +3,8 @@
 const _RAW_CACHE_LOCK = ReentrantLock()
 const _RAW_CACHE_CAPACITY = 2
 const _RAW_CACHE = Vector{Tuple{Tuple{String, Float64, Int64}, RawSensorData}}()
+const _LIBRAW_REF_CACHE_LOCK = ReentrantLock()
+const _LIBRAW_REF_CACHE = Ref{Union{Nothing, Tuple{Tuple{String, Float64, Int64, Int, Bool, Int}, Array{<:Unsigned, 3}}}}(nothing)
 
 # Stable layout of libraw_processed_image_t header (16 bytes before `unsigned char data[1]`)
 struct _LibRawProcessedImageHeader
@@ -46,6 +48,9 @@ Clears the thread-safe 2-entry LRU cache of decoded `RawSensorData`.
 function clear_raw_cache!()::Nothing
     lock(_RAW_CACHE_LOCK) do
         empty!(_RAW_CACHE)
+    end
+    lock(_LIBRAW_REF_CACHE_LOCK) do
+        _LIBRAW_REF_CACHE[] = nothing
     end
     return nothing
 end
@@ -255,10 +260,23 @@ function render_libraw_reference(
     output_bps::Int=8,
     use_camera_wb::Bool=true,
     output_color::Int=1,
+    use_cache::Bool=true,
 )::Array{<:Unsigned, 3}
     abs_path = abspath(String(path))
     isfile(abs_path) || throw(ArgumentError("RAW/DNG file not found: $(abs_path)"))
     (output_bps == 8 || output_bps == 16) || throw(ArgumentError("output_bps must be 8 or 16, got $(output_bps)"))
+
+    st = stat(abs_path)
+    ref_key = (abs_path, Float64(st.mtime), Int64(st.size), output_bps, use_camera_wb, output_color)
+    if use_cache
+        cached = lock(_LIBRAW_REF_CACHE_LOCK) do
+            entry = _LIBRAW_REF_CACHE[]
+            (entry !== nothing && entry[1] == ref_key) ? entry[2] : nothing
+        end
+        if cached !== nothing
+            return cached
+        end
+    end
 
     lr = ccall((:libraw_init, LibRaw_jll.libraw_r), Ptr{Cvoid}, (Cuint,), Cuint(0))
     lr != C_NULL || error("LibRaw libraw_init returned NULL")
@@ -322,17 +340,23 @@ function render_libraw_reference(
             Int(hdr.data_size) >= expected_bytes || error("LibRaw mem image data_size ($(hdr.data_size)) < expected ($(expected_bytes))")
 
             data_ptr = Ptr{UInt8}(mem_ptr) + sizeof(_LibRawProcessedImageHeader)
-            if hdr.bits == 8
+            result = if hdr.bits == 8
                 out = Array{UInt8, 3}(undef, h, w, 3)
                 _copy_interleaved_rgb!(out, data_ptr, h, w)
-                return out
+                out
             elseif hdr.bits == 16
                 out = Array{UInt16, 3}(undef, h, w, 3)
                 _copy_interleaved_rgb!(out, Ptr{UInt16}(data_ptr), h, w)
-                return out
+                out
             else
                 error("Unsupported LibRaw output bit depth: $(hdr.bits)")
             end
+            if use_cache
+                lock(_LIBRAW_REF_CACHE_LOCK) do
+                    _LIBRAW_REF_CACHE[] = (ref_key, result)
+                end
+            end
+            return result
         finally
             ccall((:libraw_dcraw_clear_mem, LibRaw_jll.libraw_r), Cvoid, (Ptr{Cvoid},), mem_ptr)
         end

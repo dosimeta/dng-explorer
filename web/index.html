@@ -554,11 +554,14 @@
               <div class="divider"></div>
 
               <div class="form-field">
-                <label for="pipe-compare-mode">Split-Screen Compare Against</label>
+                <label for="pipe-compare-mode">Compare Against</label>
                 <select id="pipe-compare-mode">
                   <option value="none" selected>Single View (Pure-Julia)</option>
-                  <option value="libraw">LibRaw Reference Render</option>
-                  <option value="embedded">Embedded Full-Res JPEG</option>
+                  <option value="julia_bilinear">Pure-Julia: Bilinear (3×3)</option>
+                  <option value="julia_malvar">Pure-Julia: Malvar-He-Cutler (5×5)</option>
+                  <option value="julia_half">Pure-Julia: Half (2×2 Superpixel)</option>
+                  <option value="libraw">LibRaw Reference (AHD)</option>
+                  <option value="embedded">Embedded Camera JPEG</option>
                 </select>
               </div>
 
@@ -581,19 +584,56 @@
                 </div>
               </div>
 
-              <!-- Image & Interactive Split-Screen Comparison Container -->
+              <!-- Zoom & Compare Mode Toolbar -->
+              <div class="pipe-view-toolbar">
+                <div class="control-cluster">
+                  <span class="control-label">Zoom</span>
+                  <div class="segmented-control" id="pipe-zoom-control">
+                    <button class="seg-btn active" data-zoom="0" type="button">Fit</button>
+                    <button class="seg-btn" data-zoom="1" type="button">1:1</button>
+                    <button class="seg-btn" data-zoom="2" type="button">200%</button>
+                    <button class="seg-btn" data-zoom="4" type="button">400%</button>
+                  </div>
+                </div>
+
+                <div class="control-cluster hidden" id="pipe-compare-view-wrap">
+                  <span class="control-label">Compare</span>
+                  <div class="segmented-control" id="pipe-view-mode">
+                    <button class="seg-btn active" data-view="split" type="button">Split</button>
+                    <button class="seg-btn" data-view="diff" type="button">Diff |A−B|</button>
+                  </div>
+                  <select id="pipe-diff-gain" class="compact-select hidden" aria-label="Difference amplification gain">
+                    <option value="1">×1</option>
+                    <option value="5" selected>×5</option>
+                    <option value="10">×10</option>
+                    <option value="20">×20</option>
+                  </select>
+                  <span id="pipe-diff-stats" class="diff-stats-pill mono hidden">MAE —</span>
+                </div>
+              </div>
+
+              <!-- Image, Interactive Split-Screen Comparison, Difference Canvas & Minimap -->
               <div class="compare-stage" id="pipe-compare-stage">
                 <div class="compare-inner" id="pipe-compare-inner">
-                  <img id="pipe-img-primary" class="compare-img" alt="Pure-Julia pipeline output" />
+                  <img id="pipe-img-primary" class="compare-img" alt="Pure-Julia pipeline output" draggable="false" />
                   <div class="compare-overlay hidden" id="pipe-compare-overlay">
-                    <img id="pipe-img-secondary" class="compare-img" alt="Comparison reference" />
+                    <img id="pipe-img-secondary" class="compare-img" alt="Comparison reference" draggable="false" />
                   </div>
+                  <canvas id="pipe-diff-canvas" class="compare-diff-canvas hidden"></canvas>
                   <div class="compare-divider hidden" id="pipe-compare-divider">
                     <div class="compare-handle" title="Drag to compare">⇄</div>
                   </div>
                   <span class="compare-tag left hidden" id="pipe-label-left">Reference</span>
                   <span class="compare-tag right hidden" id="pipe-label-right">Pure-Julia</span>
                 </div>
+
+                <!-- Navigator Minimap (visible when zoomed >= 1:1) -->
+                <div id="pipe-minimap" class="pipe-minimap hidden" title="Click or drag to pan detail region">
+                  <img id="pipe-minimap-img" alt="Full-frame navigator" draggable="false" />
+                  <div id="pipe-minimap-box" class="pipe-minimap-box"></div>
+                </div>
+
+                <div id="pipe-stage-hud" class="viewport-hud mono">Fit · Click image to inspect 200% detail</div>
                 <div id="pipe-loading-badge" class="viewport-badge hidden">Running Julia pipeline…</div>
               </div>
 

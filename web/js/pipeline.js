@@ -1,7 +1,11 @@
-// Tab 5: Step-by-Step Pure-Julia Conversion Pipeline, Split-Screen Comparison, Timings, RGB Histogram & Export
+// Tab 5: Step-by-Step Pure-Julia Conversion Pipeline, 1:1–400% Detail Zoom/Pan,
+// Algorithm-vs-Algorithm Split-Screen Comparison, Amplified Difference View,
+// Navigator Minimap, Timings, Output RGB Histogram & Full-Res Export
 
 import { apiPost, debounce, escapeHtml, formatBytes, showToast, STAGE_COLORS } from "./utils.js";
 import { drawRgbHistogram } from "./histogram.js";
+
+const ZOOM_LEVELS = [0, 1, 2, 4]; // 0 = Fit, 1 = 1:1, 2 = 200%, 4 = 400%
 
 const pipeState = {
   initialized: false,
@@ -22,17 +26,53 @@ const pipeState = {
   toneCurve: "srgb",
   previewMaxDim: 1400,
 
-  // Compare state
-  compareMode: "none", // "none" | "libraw" | "embedded"
+  // Detail zoom & ROI state (upright full-image coordinates)
+  zoom: 0, // 0 = Fit, 1 = 1:1, 2 = 200%, 4 = 400%
+  fullWidth: 0,
+  fullHeight: 0,
+  centerX: 0,
+  centerY: 0,
+  activeRoi: null, // { x, y, w, h } when zoom > 0
+  fitDataUrl: null, // cached Fit preview for minimap
+
+  // Compare & Difference state
+  compareMode: "none", // "none" | "julia_bilinear" | "julia_malvar" | "julia_half" | "libraw" | "embedded"
+  viewMode: "split",   // "split" | "diff"
+  diffGain: 5,
   splitPct: 50,
-  librawCacheKey: null,
-  librawDataUrl: null,
+
+  // Embedded JPEG full-res oriented canvas cache
+  embeddedCanvasKey: null,
+  embeddedCanvas: null,
+  embeddedNotifiedFile: null,
 
   // Render state
   renderToken: 0,
   lastHistogram: null,
   histScale: "linear",
 };
+
+function compareModeLabel(mode) {
+  switch (mode) {
+    case "julia_bilinear": return "Pure-Julia (bilinear)";
+    case "julia_malvar": return "Pure-Julia (malvar)";
+    case "julia_half": return "Pure-Julia (half 2×2)";
+    case "libraw": return "LibRaw Reference (AHD)";
+    case "embedded": return "Embedded Camera JPEG";
+    default: return "";
+  }
+}
+
+function isJuliaCompare(mode) {
+  return mode === "julia_bilinear" || mode === "julia_malvar" || mode === "julia_half";
+}
+
+function juliaCompareDemosaic(mode) {
+  if (mode === "julia_bilinear") return "bilinear";
+  if (mode === "julia_malvar") return "malvar";
+  if (mode === "julia_half") return "half";
+  return "malvar";
+}
 
 function updateSplitPosition(pct) {
   pipeState.splitPct = Math.max(0, Math.min(100, pct));
@@ -46,25 +86,131 @@ function updateSplitPosition(pct) {
 
 function updateCompareVisibility() {
   const active = pipeState.compareMode !== "none";
+  const isDiff = active && pipeState.viewMode === "diff";
+  const isSplit = active && !isDiff;
+
   const overlay = document.getElementById("pipe-compare-overlay");
   const divider = document.getElementById("pipe-compare-divider");
+  const diffCanvas = document.getElementById("pipe-diff-canvas");
   const lblLeft = document.getElementById("pipe-label-left");
   const lblRight = document.getElementById("pipe-label-right");
+  const viewWrap = document.getElementById("pipe-compare-view-wrap");
+  const diffGainEl = document.getElementById("pipe-diff-gain");
+  const diffStatsEl = document.getElementById("pipe-diff-stats");
 
-  overlay.classList.toggle("hidden", !active);
-  divider.classList.toggle("hidden", !active);
+  viewWrap.classList.toggle("hidden", !active);
+  diffGainEl.classList.toggle("hidden", !isDiff);
+  diffStatsEl.classList.toggle("hidden", !isDiff);
+
+  overlay.classList.toggle("hidden", !isSplit);
+  divider.classList.toggle("hidden", !isSplit);
+  diffCanvas.classList.toggle("hidden", !isDiff);
+
   lblLeft.classList.toggle("hidden", !active);
-  lblRight.classList.toggle("hidden", !active);
+  lblRight.classList.toggle("hidden", !isSplit);
 
-  if (pipeState.compareMode === "libraw") {
-    lblLeft.textContent = "LibRaw Reference";
-    lblRight.textContent = `Pure-Julia (${pipeState.demosaic})`;
-  } else if (pipeState.compareMode === "embedded") {
-    lblLeft.textContent = "Embedded Camera JPEG";
-    lblRight.textContent = `Pure-Julia (${pipeState.demosaic})`;
+  const leftName = compareModeLabel(pipeState.compareMode);
+  const rightName = `Pure-Julia (${pipeState.demosaic})`;
+  if (isDiff) {
+    lblLeft.textContent = `|${leftName} − ${rightName}| × ${pipeState.diffGain}`;
+  } else if (isSplit) {
+    lblLeft.textContent = leftName;
+    lblRight.textContent = rightName;
   }
 
+  document.querySelectorAll("#pipe-view-mode .seg-btn").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.view === pipeState.viewMode);
+  });
+
   updateSplitPosition(pipeState.splitPct);
+}
+
+function updateZoomUI() {
+  document.querySelectorAll("#pipe-zoom-control .seg-btn").forEach((btn) => {
+    btn.classList.toggle("active", Number(btn.dataset.zoom) === pipeState.zoom);
+  });
+
+  const inner = document.getElementById("pipe-compare-inner");
+  const minimap = document.getElementById("pipe-minimap");
+  const hud = document.getElementById("pipe-stage-hud");
+  const zoomed = pipeState.zoom > 0;
+
+  inner.classList.toggle("zoomed", zoomed);
+  inner.classList.toggle("pixelated", pipeState.zoom >= 2);
+  minimap.classList.toggle("hidden", !zoomed || !pipeState.fitDataUrl);
+
+  if (!zoomed) {
+    inner.style.width = "";
+    inner.style.height = "";
+    inner.style.transform = "";
+    hud.textContent = "Fit · Click image to inspect 200% detail";
+  } else if (pipeState.activeRoi) {
+    const r = pipeState.activeRoi;
+    const zoomLabel = pipeState.zoom === 1 ? "1:1 (100%)" : `${pipeState.zoom * 100}%`;
+    hud.textContent = `${zoomLabel} Native Sensor ROI · (${r.x}, ${r.y}) ${r.w}×${r.h} px · Drag to pan`;
+  }
+}
+
+function updateMinimap() {
+  const minimap = document.getElementById("pipe-minimap");
+  const img = document.getElementById("pipe-minimap-img");
+  const box = document.getElementById("pipe-minimap-box");
+  if (!minimap || !img || !box) return;
+
+  if (pipeState.fitDataUrl && img.src !== pipeState.fitDataUrl) {
+    img.src = pipeState.fitDataUrl;
+  }
+
+  if (pipeState.zoom <= 0 || !pipeState.activeRoi || !pipeState.fullWidth || !pipeState.fullHeight || !pipeState.fitDataUrl) {
+    minimap.classList.add("hidden");
+    return;
+  }
+
+  minimap.classList.remove("hidden");
+  const r = pipeState.activeRoi;
+  const leftPct = (r.x / pipeState.fullWidth) * 100;
+  const topPct = (r.y / pipeState.fullHeight) * 100;
+  const widthPct = Math.max(4, (r.w / pipeState.fullWidth) * 100);
+  const heightPct = Math.max(4, (r.h / pipeState.fullHeight) * 100);
+
+  box.style.left = `${leftPct.toFixed(2)}%`;
+  box.style.top = `${topPct.toFixed(2)}%`;
+  box.style.width = `${widthPct.toFixed(2)}%`;
+  box.style.height = `${heightPct.toFixed(2)}%`;
+}
+
+function computeTargetRoi() {
+  if (pipeState.zoom <= 0 || !pipeState.fullWidth || !pipeState.fullHeight) {
+    return null;
+  }
+  const stage = document.getElementById("pipe-compare-stage");
+  const rect = stage.getBoundingClientRect();
+  const stageW = Math.max(360, Math.floor((rect.width || 840) - 4));
+  const stageH = Math.max(360, Math.floor((rect.height || 536) - 4));
+
+  const roiW = Math.min(pipeState.fullWidth, Math.max(64, Math.round(stageW / pipeState.zoom)));
+  const roiH = Math.min(pipeState.fullHeight, Math.max(64, Math.round(stageH / pipeState.zoom)));
+
+  const cx = pipeState.centerX > 0 ? pipeState.centerX : pipeState.fullWidth / 2;
+  const cy = pipeState.centerY > 0 ? pipeState.centerY : pipeState.fullHeight / 2;
+
+  const x = Math.max(0, Math.min(pipeState.fullWidth - roiW, Math.round(cx - roiW / 2)));
+  const y = Math.max(0, Math.min(pipeState.fullHeight - roiH, Math.round(cy - roiH / 2)));
+
+  pipeState.centerX = x + roiW / 2;
+  pipeState.centerY = y + roiH / 2;
+  return { x, y, w: roiW, h: roiH };
+}
+
+function applyZoomedInnerSize(imgW, imgH) {
+  const inner = document.getElementById("pipe-compare-inner");
+  if (pipeState.zoom > 0 && imgW > 0 && imgH > 0) {
+    inner.style.width = `${Math.round(imgW * pipeState.zoom)}px`;
+    inner.style.height = `${Math.round(imgH * pipeState.zoom)}px`;
+  } else {
+    inner.style.width = "";
+    inner.style.height = "";
+  }
 }
 
 function pickBestEmbeddedPreview(previews) {
@@ -78,102 +224,152 @@ function pickBestEmbeddedPreview(previews) {
   return best;
 }
 
-function loadOrientedImageUrl(url, orientation) {
-  if (!orientation || orientation <= 1 || orientation > 8) {
-    return Promise.resolve(url);
-  }
-  return new Promise((resolve) => {
+function loadOrientedCanvas(url, orientation) {
+  return new Promise((resolve, reject) => {
     const img = new Image();
     img.onload = () => {
       const iw = img.naturalWidth;
       const ih = img.naturalHeight;
       if (!iw || !ih) {
-        resolve(url);
+        reject(new Error("Empty preview image"));
         return;
       }
-      const swap = orientation >= 5 && orientation <= 8;
-      const maxDim = 1600;
-      const scale = Math.min(1, maxDim / Math.max(iw, ih));
-      const dw = Math.max(1, Math.round(iw * scale));
-      const dh = Math.max(1, Math.round(ih * scale));
+      const orient = orientation >= 1 && orientation <= 8 ? orientation : 1;
+      const swap = orient >= 5 && orient <= 8;
       const canvas = document.createElement("canvas");
-      canvas.width = swap ? dh : dw;
-      canvas.height = swap ? dw : dh;
+      canvas.width = swap ? ih : iw;
+      canvas.height = swap ? iw : ih;
       const ctx = canvas.getContext("2d");
-      switch (orientation) {
-        case 2: ctx.transform(-1, 0, 0, 1, dw, 0); break;
-        case 3: ctx.transform(-1, 0, 0, -1, dw, dh); break;
-        case 4: ctx.transform(1, 0, 0, -1, 0, dh); break;
+      switch (orient) {
+        case 2: ctx.transform(-1, 0, 0, 1, iw, 0); break;
+        case 3: ctx.transform(-1, 0, 0, -1, iw, ih); break;
+        case 4: ctx.transform(1, 0, 0, -1, 0, ih); break;
         case 5: ctx.transform(0, 1, 1, 0, 0, 0); break;
-        case 6: ctx.transform(0, 1, -1, 0, dh, 0); break;
-        case 7: ctx.transform(0, -1, -1, 0, dh, dw); break;
-        case 8: ctx.transform(0, -1, 1, 0, 0, dw); break;
+        case 6: ctx.transform(0, 1, -1, 0, ih, 0); break;
+        case 7: ctx.transform(0, -1, -1, 0, ih, iw); break;
+        case 8: ctx.transform(0, -1, 1, 0, 0, iw); break;
       }
-      ctx.drawImage(img, 0, 0, dw, dh);
-      resolve(canvas.toDataURL("image/jpeg", 0.92));
+      ctx.drawImage(img, 0, 0, iw, ih);
+      resolve(canvas);
     };
-    img.onerror = () => resolve(url);
+    img.onerror = () => reject(new Error("Failed to load embedded JPEG preview"));
     img.src = url;
   });
 }
 
-async function ensureComparisonSource() {
-  const secImg = document.getElementById("pipe-img-secondary");
-  updateCompareVisibility();
+async function getEmbeddedComparisonDataUrl(roi) {
+  const best = pickBestEmbeddedPreview(pipeState.previews);
+  if (!best) {
+    showToast("This DNG has no embedded preview image to compare against.", "info");
+    return null;
+  }
+  if (!best.is_full_size && pipeState.embeddedNotifiedFile !== pipeState.fileId) {
+    pipeState.embeddedNotifiedFile = pipeState.fileId;
+    showToast(`Comparing against largest embedded preview (${best.width}×${best.height})`, "info", 2800);
+  }
 
-  if (pipeState.compareMode === "none" || !pipeState.fileId) {
+  const orient = pipeState.calib?.orientation || 1;
+  const cacheKey = `${pipeState.fileId}::${best.ifd_path}::${orient}`;
+  if (pipeState.embeddedCanvasKey !== cacheKey || !pipeState.embeddedCanvas) {
+    pipeState.embeddedCanvas = await loadOrientedCanvas(best.image_url, orient);
+    pipeState.embeddedCanvasKey = cacheKey;
+  }
+
+  const src = pipeState.embeddedCanvas;
+  const out = document.createElement("canvas");
+  if (roi && pipeState.fullWidth > 0 && pipeState.fullHeight > 0) {
+    const sx = (roi.x / pipeState.fullWidth) * src.width;
+    const sy = (roi.y / pipeState.fullHeight) * src.height;
+    const sw = (roi.w / pipeState.fullWidth) * src.width;
+    const sh = (roi.h / pipeState.fullHeight) * src.height;
+    out.width = roi.w;
+    out.height = roi.h;
+    const ctx = out.getContext("2d");
+    ctx.imageSmoothingEnabled = true;
+    ctx.drawImage(src, sx, sy, sw, sh, 0, 0, roi.w, roi.h);
+  } else {
+    const maxDim = Math.max(1200, pipeState.previewMaxDim);
+    const scale = Math.min(1, maxDim / Math.max(src.width, src.height));
+    out.width = Math.max(1, Math.round(src.width * scale));
+    out.height = Math.max(1, Math.round(src.height * scale));
+    const ctx = out.getContext("2d");
+    ctx.drawImage(src, 0, 0, out.width, out.height);
+  }
+  return out.toDataURL("image/png");
+}
+
+function loadImageElement(dataUrl) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error("Image decode error"));
+    img.src = dataUrl;
+  });
+}
+
+function recomputeDiffCanvas() {
+  const active = pipeState.compareMode !== "none" && pipeState.viewMode === "diff";
+  const canvas = document.getElementById("pipe-diff-canvas");
+  const statsEl = document.getElementById("pipe-diff-stats");
+  if (!active || !canvas) return;
+
+  const imgA = document.getElementById("pipe-img-primary");
+  const imgB = document.getElementById("pipe-img-secondary");
+  if (!imgA || !imgB || !imgA.complete || !imgB.complete || !imgA.naturalWidth || !imgB.naturalWidth) {
     return;
   }
 
-  if (pipeState.compareMode === "embedded") {
-    const best = pickBestEmbeddedPreview(pipeState.previews);
-    if (!best) {
-      showToast("This DNG has no embedded preview image to compare against.", "info");
-      return;
-    }
-    const orient = pipeState.calib?.orientation || 1;
-    const cacheKey = `${pipeState.fileId}::${best.ifd_path}::${orient}`;
-    if (pipeState.embeddedCacheKey === cacheKey && pipeState.embeddedDataUrl) {
-      secImg.src = pipeState.embeddedDataUrl;
-    } else {
-      const orientedSrc = await loadOrientedImageUrl(best.image_url, orient);
-      if (pipeState.compareMode !== "embedded") return;
-      pipeState.embeddedCacheKey = cacheKey;
-      pipeState.embeddedDataUrl = orientedSrc;
-      secImg.src = orientedSrc;
-    }
-    if (!best.is_full_size) {
-      showToast(`Comparing against largest embedded preview (${best.width}×${best.height})`, "info", 2800);
-    }
-    return;
+  const w = imgA.naturalWidth;
+  const h = imgA.naturalHeight;
+  canvas.width = w;
+  canvas.height = h;
+
+  const offA = document.createElement("canvas");
+  offA.width = w;
+  offA.height = h;
+  const ctxA = offA.getContext("2d", { willReadFrequently: true });
+  ctxA.drawImage(imgA, 0, 0, w, h);
+  const dataA = ctxA.getImageData(0, 0, w, h).data;
+
+  const offB = document.createElement("canvas");
+  offB.width = w;
+  offB.height = h;
+  const ctxB = offB.getContext("2d", { willReadFrequently: true });
+  ctxB.drawImage(imgB, 0, 0, w, h);
+  const dataB = ctxB.getImageData(0, 0, w, h).data;
+
+  const ctxOut = canvas.getContext("2d");
+  const outImg = ctxOut.createImageData(w, h);
+  const out = outImg.data;
+  const gain = Number(pipeState.diffGain) || 5;
+
+  let sumAbs = 0;
+  let sumSq = 0;
+  let maxAbs = 0;
+  const nPixels = w * h;
+
+  for (let i = 0; i < dataA.length; i += 4) {
+    const dr = Math.abs(dataA[i] - dataB[i]);
+    const dg = Math.abs(dataA[i + 1] - dataB[i + 1]);
+    const db = Math.abs(dataA[i + 2] - dataB[i + 2]);
+    sumAbs += dr + dg + db;
+    sumSq += dr * dr + dg * dg + db * db;
+    if (dr > maxAbs) maxAbs = dr;
+    if (dg > maxAbs) maxAbs = dg;
+    if (db > maxAbs) maxAbs = db;
+    out[i] = Math.min(255, dr * gain);
+    out[i + 1] = Math.min(255, dg * gain);
+    out[i + 2] = Math.min(255, db * gain);
+    out[i + 3] = 255;
   }
 
-  if (pipeState.compareMode === "libraw") {
-    const cacheKey = `${pipeState.fileId}::${pipeState.previewMaxDim}`;
-    if (pipeState.librawCacheKey === cacheKey && pipeState.librawDataUrl) {
-      secImg.src = pipeState.librawDataUrl;
-      return;
-    }
+  ctxOut.putImageData(outImg, 0, 0);
 
-    const badge = document.getElementById("pipe-loading-badge");
-    badge.textContent = "Rendering LibRaw reference…";
-    badge.classList.remove("hidden");
-
-    try {
-      const data = await apiPost("/api/dng/pipeline/render", {
-        file: pipeState.fileId,
-        engine: "libraw",
-        stage: "final",
-        preview_max_dim: pipeState.previewMaxDim,
-      });
-      pipeState.librawCacheKey = cacheKey;
-      pipeState.librawDataUrl = data.image_data_url;
-      secImg.src = data.image_data_url;
-    } catch (err) {
-      showToast(`LibRaw reference failed: ${err.message}`, "error");
-    } finally {
-      badge.classList.add("hidden");
-    }
+  const nVals = Math.max(1, nPixels * 3);
+  const mae = sumAbs / nVals;
+  const rmse = Math.sqrt(sumSq / nVals);
+  if (statsEl) {
+    statsEl.textContent = `MAE ${mae.toFixed(2)} · RMSE ${rmse.toFixed(2)} · Max Δ ${maxAbs}`;
   }
 }
 
@@ -184,7 +380,7 @@ function renderTimings(timings, totalMs) {
 
   totalEl.textContent = `${Number(totalMs || 0).toFixed(1)} ms`;
   const items = Array.isArray(timings) ? timings : [];
-  const sum = items.reduce((acc, t) => acc + Math.max(0, Number(t.ms) || 0), 0) || 1;
+  const sum = Math.max(0.01, items.reduce((acc, t) => acc + (Number(t.ms) || 0), 0));
 
   track.innerHTML = items
     .map((t, i) => {
@@ -214,7 +410,7 @@ function redrawOutputHistogram() {
 }
 
 function buildRenderPayload(overrides = {}) {
-  return {
+  const payload = {
     file: pipeState.fileId,
     engine: "julia",
     stage: pipeState.stage,
@@ -226,30 +422,130 @@ function buildRenderPayload(overrides = {}) {
     color_space: pipeState.colorSpace,
     tone_curve: pipeState.toneCurve,
     apply_crop: pipeState.applyCrop,
-    preview_max_dim: pipeState.previewMaxDim,
+    preview_max_dim: pipeState.zoom > 0 ? 0 : pipeState.previewMaxDim,
     ...overrides,
   };
+  return payload;
+}
+
+async function fetchSecondaryDataUrl(roi) {
+  const mode = pipeState.compareMode;
+  if (mode === "none") return null;
+
+  if (mode === "embedded") {
+    return await getEmbeddedComparisonDataUrl(roi);
+  }
+
+  if (isJuliaCompare(mode)) {
+    const payload = buildRenderPayload({
+      engine: "julia",
+      demosaic: juliaCompareDemosaic(mode),
+      ...(roi ? { roi, preview_max_dim: 0 } : {}),
+    });
+    const data = await apiPost("/api/dng/pipeline/render", payload);
+    return data.image_data_url;
+  }
+
+  if (mode === "libraw") {
+    const payload = {
+      file: pipeState.fileId,
+      engine: "libraw",
+      stage: "final",
+      wb_mode: pipeState.wbMode,
+      color_space: pipeState.colorSpace,
+      apply_crop: pipeState.applyCrop,
+      preview_max_dim: roi ? 0 : pipeState.previewMaxDim,
+      ...(roi ? { roi } : {}),
+    };
+    const data = await apiPost("/api/dng/pipeline/render", payload);
+    return data.image_data_url;
+  }
+
+  return null;
 }
 
 async function renderPipeline() {
   if (!pipeState.fileId) return;
   const token = ++pipeState.renderToken;
   const badge = document.getElementById("pipe-loading-badge");
-  badge.textContent = `Running Julia (${pipeState.stage} · ${pipeState.demosaic})…`;
+
+  const roi = computeTargetRoi();
+  pipeState.activeRoi = roi;
+
+  const modeLabel = roi
+    ? `${pipeState.zoom === 1 ? "1:1" : `${pipeState.zoom * 100}%`} ROI · ${pipeState.demosaic}`
+    : `${pipeState.stage} · ${pipeState.demosaic}`;
+  badge.textContent =
+    pipeState.compareMode !== "none"
+      ? `Rendering ${modeLabel} vs ${compareModeLabel(pipeState.compareMode)}…`
+      : `Running Julia (${modeLabel})…`;
   badge.classList.remove("hidden");
 
   try {
-    const data = await apiPost("/api/dng/pipeline/render", buildRenderPayload());
+    const primaryPayload = buildRenderPayload(roi ? { roi, preview_max_dim: 0 } : {});
+    const primaryPromise = apiPost("/api/dng/pipeline/render", primaryPayload);
+    const secondaryPromise =
+      pipeState.compareMode !== "none"
+        ? fetchSecondaryDataUrl(roi).catch((err) => {
+            showToast(`Comparison render failed: ${err.message}`, "error", 4500);
+            return null;
+          })
+        : Promise.resolve(null);
+
+    const [primaryData, secondaryUrl] = await Promise.all([primaryPromise, secondaryPromise]);
     if (token !== pipeState.renderToken) return;
 
-    const primaryImg = document.getElementById("pipe-img-primary");
-    primaryImg.src = data.image_data_url;
-    document.getElementById("pipe-res-badge").textContent = `${data.width} × ${data.height}`;
+    if (primaryData.full_width > 0 && primaryData.full_height > 0) {
+      const dimsChanged =
+        pipeState.fullWidth !== primaryData.full_width ||
+        pipeState.fullHeight !== primaryData.full_height;
+      pipeState.fullWidth = primaryData.full_width;
+      pipeState.fullHeight = primaryData.full_height;
+      if (dimsChanged && pipeState.zoom === 0) {
+        pipeState.centerX = pipeState.fullWidth / 2;
+        pipeState.centerY = pipeState.fullHeight / 2;
+      }
+    }
 
-    renderTimings(data.timings, data.total_ms);
-    pipeState.lastHistogram = data.histogram;
+    if (primaryData.roi) {
+      pipeState.activeRoi = primaryData.roi;
+    } else if (pipeState.zoom === 0) {
+      pipeState.activeRoi = null;
+      pipeState.fitDataUrl = primaryData.image_data_url;
+    }
+
+    const primaryImg = document.getElementById("pipe-img-primary");
+    const secondaryImg = document.getElementById("pipe-img-secondary");
+
+    // Pre-decode images before swapping so split & diff canvas update atomically
+    const loadTasks = [loadImageElement(primaryData.image_data_url)];
+    if (secondaryUrl) {
+      loadTasks.push(loadImageElement(secondaryUrl));
+    }
+    await Promise.all(loadTasks);
+    if (token !== pipeState.renderToken) return;
+
+    primaryImg.src = primaryData.image_data_url;
+    if (secondaryUrl) {
+      secondaryImg.src = secondaryUrl;
+    }
+
+    applyZoomedInnerSize(primaryData.width, primaryData.height);
+
+    const resText = pipeState.activeRoi
+      ? `${primaryData.width} × ${primaryData.height} crop of ${pipeState.fullWidth} × ${pipeState.fullHeight}`
+      : `${primaryData.width} × ${primaryData.height} (full: ${pipeState.fullWidth} × ${pipeState.fullHeight})`;
+    document.getElementById("pipe-res-badge").textContent = resText;
+
+    renderTimings(primaryData.timings, primaryData.total_ms);
+    pipeState.lastHistogram = primaryData.histogram;
     redrawOutputHistogram();
+    updateZoomUI();
+    updateMinimap();
     updateCompareVisibility();
+    if (pipeState.compareMode !== "none" && pipeState.viewMode === "diff" && secondaryUrl) {
+      recomputeDiffCanvas();
+    }
   } catch (err) {
     if (token === pipeState.renderToken) {
       showToast(`Pipeline render error: ${err.message}`, "error", 5000);
@@ -261,7 +557,18 @@ async function renderPipeline() {
   }
 }
 
-const scheduleRender = debounce(renderPipeline, 140);
+const scheduleRender = debounce(renderPipeline, 130);
+
+function setZoom(newZoom, focusX = null, focusY = null) {
+  if (!pipeState.fullWidth || !pipeState.fullHeight) return;
+  pipeState.zoom = newZoom;
+  if (focusX !== null && focusY !== null) {
+    pipeState.centerX = Math.max(0, Math.min(pipeState.fullWidth, focusX));
+    pipeState.centerY = Math.max(0, Math.min(pipeState.fullHeight, focusY));
+  }
+  updateZoomUI();
+  renderPipeline();
+}
 
 function syncControlsFromState() {
   document.querySelectorAll("#pipeline-stepper .step-btn").forEach((btn) => {
@@ -282,61 +589,163 @@ function syncControlsFromState() {
   document.getElementById("pipe-tone").value = pipeState.toneCurve;
   document.getElementById("pipe-preview-dim").value = String(pipeState.previewMaxDim);
   document.getElementById("pipe-compare-mode").value = pipeState.compareMode;
+  document.getElementById("pipe-diff-gain").value = String(pipeState.diffGain);
+  updateZoomUI();
+  updateCompareVisibility();
 }
 
-function wireSplitDrag() {
+function wireStageInteractions() {
+  const stage = document.getElementById("pipe-compare-stage");
   const inner = document.getElementById("pipe-compare-inner");
   const divider = document.getElementById("pipe-compare-divider");
-  let dragging = false;
+  const minimap = document.getElementById("pipe-minimap");
 
-  const updateFromClientX = (clientX) => {
+  let dragMode = null; // "split" | "pan" | "minimap"
+  let panStartX = 0;
+  let panStartY = 0;
+  let panDx = 0;
+  let panDy = 0;
+
+  const updateSplitFromClientX = (clientX) => {
     const rect = inner.getBoundingClientRect();
     if (rect.width <= 0) return;
     const pct = ((clientX - rect.left) / rect.width) * 100;
     updateSplitPosition(pct);
   };
 
+  const panMinimapToClient = (clientX, clientY) => {
+    const img = document.getElementById("pipe-minimap-img");
+    const rect = img.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0 || !pipeState.fullWidth || !pipeState.fullHeight) return;
+    const u = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    const v = Math.max(0, Math.min(1, (clientY - rect.top) / rect.height));
+    pipeState.centerX = u * pipeState.fullWidth;
+    pipeState.centerY = v * pipeState.fullHeight;
+    pipeState.activeRoi = computeTargetRoi();
+    updateMinimap();
+  };
+
+  // Split divider drag (highest priority in both Fit and zoomed modes)
   divider.addEventListener("mousedown", (e) => {
     e.preventDefault();
-    dragging = true;
-  });
-
-  inner.addEventListener("mousedown", (e) => {
-    if (pipeState.compareMode === "none") return;
-    dragging = true;
-    updateFromClientX(e.clientX);
-  });
-
-  window.addEventListener("mousemove", (e) => {
-    if (!dragging) return;
-    updateFromClientX(e.clientX);
-  });
-
-  window.addEventListener("mouseup", () => {
-    dragging = false;
+    e.stopPropagation();
+    dragMode = "split";
   });
 
   divider.addEventListener(
     "touchstart",
     (e) => {
       e.preventDefault();
-      dragging = true;
+      e.stopPropagation();
+      dragMode = "split";
     },
     { passive: false }
   );
 
+  // Minimap click/drag navigation
+  minimap.addEventListener("mousedown", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    dragMode = "minimap";
+    panMinimapToClient(e.clientX, e.clientY);
+  });
+
+  // Image click (in Fit -> zoom 200% at clicked detail) or drag-pan (when zoomed)
+  inner.addEventListener("mousedown", (e) => {
+    if (e.button !== 0) return;
+    if (e.target.closest("#pipe-compare-divider")) return;
+
+    if (pipeState.zoom === 0) {
+      // Click-to-inspect at 200% centered on clicked image coordinate
+      const rect = inner.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0 && pipeState.fullWidth > 0 && pipeState.fullHeight > 0) {
+        const u = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+        const v = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+        setZoom(2, u * pipeState.fullWidth, v * pipeState.fullHeight);
+      }
+      return;
+    }
+
+    e.preventDefault();
+    dragMode = "pan";
+    panStartX = e.clientX;
+    panStartY = e.clientY;
+    panDx = 0;
+    panDy = 0;
+    inner.classList.add("panning");
+  });
+
+  window.addEventListener("mousemove", (e) => {
+    if (dragMode === "split") {
+      updateSplitFromClientX(e.clientX);
+    } else if (dragMode === "pan") {
+      panDx = e.clientX - panStartX;
+      panDy = e.clientY - panStartY;
+      inner.style.transform = `translate(${panDx}px, ${panDy}px)`;
+    } else if (dragMode === "minimap") {
+      panMinimapToClient(e.clientX, e.clientY);
+    }
+  });
+
+  window.addEventListener("mouseup", () => {
+    if (dragMode === "pan") {
+      inner.classList.remove("panning");
+      inner.style.transform = "";
+      if (Math.abs(panDx) > 2 || Math.abs(panDy) > 2) {
+        pipeState.centerX -= panDx / pipeState.zoom;
+        pipeState.centerY -= panDy / pipeState.zoom;
+        renderPipeline();
+      }
+    } else if (dragMode === "minimap") {
+      renderPipeline();
+    }
+    dragMode = null;
+  });
+
   window.addEventListener(
     "touchmove",
     (e) => {
-      if (!dragging || !e.touches.length) return;
-      updateFromClientX(e.touches[0].clientX);
+      if (dragMode === "split" && e.touches.length) {
+        updateSplitFromClientX(e.touches[0].clientX);
+      }
     },
     { passive: true }
   );
 
   window.addEventListener("touchend", () => {
-    dragging = false;
+    dragMode = null;
   });
+
+  // Mouse wheel zoom stepping over the stage
+  stage.addEventListener(
+    "wheel",
+    (e) => {
+      if (!pipeState.fullWidth || !pipeState.fullHeight) return;
+      e.preventDefault();
+      const idx = ZOOM_LEVELS.indexOf(pipeState.zoom);
+      const nextIdx = e.deltaY < 0
+        ? Math.min(ZOOM_LEVELS.length - 1, idx + 1)
+        : Math.max(0, idx - 1);
+      if (nextIdx === idx) return;
+
+      const rect = inner.getBoundingClientRect();
+      let focusX = pipeState.centerX;
+      let focusY = pipeState.centerY;
+      if (rect.width > 0 && rect.height > 0) {
+        const u = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+        const v = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+        if (pipeState.zoom === 0) {
+          focusX = u * pipeState.fullWidth;
+          focusY = v * pipeState.fullHeight;
+        } else if (pipeState.activeRoi) {
+          focusX = pipeState.activeRoi.x + u * pipeState.activeRoi.w;
+          focusY = pipeState.activeRoi.y + v * pipeState.activeRoi.h;
+        }
+      }
+      setZoom(ZOOM_LEVELS[nextIdx], focusX, focusY);
+    },
+    { passive: false }
+  );
 }
 
 function wireExportModal() {
@@ -437,8 +846,34 @@ export function initPipelineTab({ getCurrentFile }) {
     });
   });
 
+  // Zoom controls
+  document.querySelectorAll("#pipe-zoom-control .seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      setZoom(Number(btn.dataset.zoom));
+    });
+  });
+
+  // Split vs Diff toggle
+  document.querySelectorAll("#pipe-view-mode .seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      pipeState.viewMode = btn.dataset.view;
+      updateCompareVisibility();
+      if (pipeState.viewMode === "diff") {
+        recomputeDiffCanvas();
+      }
+    });
+  });
+
+  // Diff gain selector
+  document.getElementById("pipe-diff-gain").addEventListener("change", (e) => {
+    pipeState.diffGain = Number(e.target.value) || 5;
+    updateCompareVisibility();
+    recomputeDiffCanvas();
+  });
+
   document.getElementById("pipe-demosaic").addEventListener("change", (e) => {
     pipeState.demosaic = e.target.value;
+    updateCompareVisibility();
     renderPipeline();
   });
 
@@ -489,14 +924,15 @@ export function initPipelineTab({ getCurrentFile }) {
   document.getElementById("pipe-preview-dim").addEventListener("change", (e) => {
     pipeState.previewMaxDim = Number(e.target.value) || 1400;
     renderPipeline();
-    if (pipeState.compareMode === "libraw") {
-      ensureComparisonSource();
-    }
   });
 
   document.getElementById("pipe-compare-mode").addEventListener("change", (e) => {
     pipeState.compareMode = e.target.value;
-    ensureComparisonSource();
+    if (pipeState.compareMode === "none") {
+      pipeState.viewMode = "split";
+    }
+    updateCompareVisibility();
+    renderPipeline();
   });
 
   document.getElementById("btn-pipeline-reset").addEventListener("click", () => {
@@ -510,6 +946,8 @@ export function initPipelineTab({ getCurrentFile }) {
     pipeState.applyCrop = true;
     pipeState.colorSpace = "srgb";
     pipeState.toneCurve = "srgb";
+    pipeState.zoom = 0;
+    pipeState.activeRoi = null;
     syncControlsFromState();
     renderPipeline();
   });
@@ -523,9 +961,17 @@ export function initPipelineTab({ getCurrentFile }) {
     });
   });
 
-  window.addEventListener("resize", debounce(redrawOutputHistogram, 150));
+  window.addEventListener(
+    "resize",
+    debounce(() => {
+      redrawOutputHistogram();
+      if (pipeState.zoom > 0) {
+        renderPipeline();
+      }
+    }, 180)
+  );
 
-  wireSplitDrag();
+  wireStageInteractions();
   wireExportModal();
 }
 
@@ -536,8 +982,16 @@ export async function loadPipelineTab(fileId, calib, previews) {
   pipeState.previews = previews || [];
 
   if (isNewFile) {
-    pipeState.librawCacheKey = null;
-    pipeState.librawDataUrl = null;
+    pipeState.zoom = 0;
+    pipeState.activeRoi = null;
+    pipeState.fullWidth = 0;
+    pipeState.fullHeight = 0;
+    pipeState.centerX = 0;
+    pipeState.centerY = 0;
+    pipeState.fitDataUrl = null;
+    pipeState.embeddedCanvasKey = null;
+    pipeState.embeddedCanvas = null;
+    pipeState.embeddedNotifiedFile = null;
     const gains = calib?.wb_gains || [1.0, 1.0, 1.0];
     pipeState.wbGains = [
       Math.max(0.4, Math.min(3.5, Number(gains[0]) || 1.0)),
@@ -548,7 +1002,4 @@ export async function loadPipelineTab(fileId, calib, previews) {
   }
 
   await renderPipeline();
-  if (pipeState.compareMode !== "none") {
-    await ensureComparisonSource();
-  }
 }
