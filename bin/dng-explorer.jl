@@ -10,8 +10,12 @@ Usage:
   julia --project=. bin/dng-explorer.jl <command> [options]
 
 Commands:
-  serve   [--port 8080] [--host 127.0.0.1] [--dir .]
+  serve   [--port 8080] [--host 127.0.0.1] [--dir .] [--allow-remote]
           Start the local Web Explorer UI and HTTP JSON/Binary API server.
+          Binds loopback hosts (127.0.0.1 / localhost / ::1) by default; use
+          --allow-remote to explicitly permit binding a non-loopback address
+          (exposes unauthenticated local .DNG read APIs—including outside --dir—
+          and export APIs within --dir to the network).
 
   inspect <file.DNG> [--no-raw]
           Print a detailed structural, calibration, opcode, and raw sensor report.
@@ -90,6 +94,7 @@ function cmd_serve(args::Vector{String})
     port = 8080
     host = "127.0.0.1"
     dir = pwd()
+    allow_remote = false
 
     i = 1
     while i <= length(args)
@@ -112,6 +117,8 @@ function cmd_serve(args::Vector{String})
             dir = args[i]
         elseif startswith(a, "--dir=")
             dir = String(split(a, "="; limit=2)[2])
+        elseif a == "--allow-remote"
+            allow_remote = true
         else
             println(stderr, "Unknown option for serve: $a")
             return 1
@@ -121,12 +128,15 @@ function cmd_serve(args::Vector{String})
 
     Base.exit_on_sigint(false)
     try
-        serve(; dir=dir, host=host, port=port, async=false)
+        serve(; dir=dir, host=host, port=port, allow_remote=allow_remote, async=false)
     catch e
         if e isa InterruptException
             println("\nServer stopped.")
             flush(stdout)
             return 0
+        elseif e isa ArgumentError
+            println(stderr, "Error: ", e.msg)
+            return 1
         end
         rethrow(e)
     end

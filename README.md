@@ -80,8 +80,17 @@ Then open **http://127.0.0.1:8080** in your browser. You can switch between any 
 
 Options for `serve`:
 ```bash
-julia -t auto --project=. bin/dng-explorer.jl serve [--port 8080] [--host 127.0.0.1] [--dir .]
+julia -t auto --project=. bin/dng-explorer.jl serve [--port 8080] [--host 127.0.0.1] [--dir .] [--allow-remote]
 ```
+
+> **Security note:** The server exposes unauthenticated local `.DNG` read APIs
+> (including arbitrary paths via **Open Path…**, not only `--dir`) and image
+> export APIs. By default it refuses to bind any non-loopback host (`localhost`,
+> `127.0.0.0/8`, `::1`), rejects non-loopback `Host` headers (DNS-rebinding
+> protection), and requires `Content-Type: application/json` on `POST` endpoints
+> (CSRF mitigation). Pass `--allow-remote` only on trusted networks. Exported
+> images are always sandboxed strictly inside the served `--dir` tree (default
+> target: `<dir>/exports/`).
 
 ### 2. Inspect a DNG from the Command Line
 

@@ -2,7 +2,6 @@ module DngExplorer
 
 using Base64
 using ColorTypes
-using Dates
 using FixedPointNumbers
 using HTTP
 using ImageCore
@@ -13,6 +12,7 @@ using LinearAlgebra
 using Mmap
 using PNGFiles
 using Printf
+using Sockets
 using Statistics
 using TiffImages
 

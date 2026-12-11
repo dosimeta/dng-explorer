@@ -41,18 +41,21 @@ All workers (`parser`, `pipeline`, `web-ui`, `verifier`) must adhere to this exa
   - Helper to encode an `(H, W, 3)` RGB image to in-memory PNG bytes for HTTP responses.
 
 ### Server & CLI (`web-ui` worker)
-- `serve(; dir::AbstractString=pwd(), host::AbstractString="127.0.0.1", port::Int=8080, async::Bool=false)`
+- `serve(; dir::AbstractString=pwd(), host::AbstractString="127.0.0.1", port::Int=8080, async::Bool=false, allow_remote::Bool=false)`
   - When `async=true`, returns the `HTTP.Server` object (which can be closed with `close(srv)`) so tests can start and cleanly stop the server on an ephemeral port (`port=0` or specified port).
+  - **Loopback gate & DNS-rebinding guard:** unless `allow_remote=true`, binding any host that is not `localhost` / `127.0.0.0/8` / `::1` throws an `ArgumentError`, and requests with a non-loopback `Host` header are rejected with `403` (the API exposes local `.DNG` read & conversion, so public binds require explicit opt-in via CLI flag `--allow-remote`).
 
 ---
 
 ## 2. HTTP JSON & Binary API Contract
 
 All JSON responses include `Content-Type: application/json; charset=utf-8`.
-All error responses return HTTP `400`, `404`, or `500` with JSON body:
+All error responses return HTTP `400`, `403`, `404`, `405`, `415`, or `500` with JSON body:
 ```json
 { "error": "Human-readable error message" }
 ```
+- `403` is returned for forbidden static asset paths or non-loopback `Host` headers when running in loopback-only mode (DNS-rebinding mitigation).
+- `415` is returned by `POST` endpoints when the request `Content-Type` media type is not `application/json` (cross-site form/`text/plain` CSRF mitigation).
 
 Static assets:
 - `GET /` -> `web/index.html` (`text/html; charset=utf-8`)
@@ -376,6 +379,7 @@ Request JSON:
 }
 ```
 If `out_path` is empty, server writes to `<root_dir>/exports/<basename>_<engine>_<demosaic>.<ext>`.
+Export targets (including resolved symlinks) must land strictly inside `root_dir` and must not point to an existing directory; anything else is rejected with `400` (write sandbox).
 Response `200 OK`:
 ```json
 {

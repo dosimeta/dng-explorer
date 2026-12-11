@@ -8,6 +8,7 @@ end
 mutable struct ServerState
     root_dir::String
     web_dir::String
+    allow_remote::Bool
     lock::ReentrantLock
     opened_files::Vector{String}
     doc_cache::Dict{Tuple{String, Float64}, DngDocument}
@@ -18,17 +19,19 @@ end
 
 const _MAX_META_CACHE = 16
 
-function ServerState(root_dir::AbstractString)
-    abs_root = abspath(String(root_dir))
+function ServerState(root_dir::AbstractString; allow_remote::Bool=false)
+    abs_root = _strip_trailing_sep(abspath(String(root_dir)))
     pkg_root = pkgdir(DngExplorer)
-    web_dir = if pkg_root !== nothing && isdir(joinpath(pkg_root, "web"))
+    raw_web_dir = if pkg_root !== nothing && isdir(joinpath(pkg_root, "web"))
         abspath(joinpath(pkg_root, "web"))
     else
         abspath(normpath(joinpath(@__DIR__, "..", "web")))
     end
+    web_dir = _strip_trailing_sep(raw_web_dir)
     return ServerState(
         abs_root,
         web_dir,
+        allow_remote,
         ReentrantLock(),
         String[],
         Dict{Tuple{String, Float64}, DngDocument}(),
@@ -36,6 +39,120 @@ function ServerState(root_dir::AbstractString)
         Dict{Tuple{String, Float64}, Vector{EmbeddedPreview}}(),
         Dict{Tuple{String, Float64}, RawAnalysis}(),
     )
+end
+
+# ---------------------------------------------------------------------------
+# Security Helpers (loopback binding/Host gate & path containment)
+# ---------------------------------------------------------------------------
+
+"""
+    _is_loopback_host(host::AbstractString) -> Bool
+
+Return `true` only for hosts that are unambiguously loopback: the literal
+`localhost`, any IPv4 address in `127.0.0.0/8`, or IPv6 `::1`. Unparseable
+hostnames and every other address (including `0.0.0.0` and private/LAN ranges)
+are treated as non-loopback, so binding to them requires an explicit opt-in.
+"""
+function _is_loopback_host(host::AbstractString)::Bool
+    h = lowercase(strip(String(host)))
+    h == "localhost" && return true
+    ip = try
+        parse(IPAddr, h)
+    catch
+        nothing
+    end
+    ip === nothing && return false
+    return ip isa IPv4 ? (ip.host >> 24) == 0x7F : ip == ip"::1"
+end
+
+"""
+    _is_loopback_host_header(host_header::AbstractString) -> Bool
+
+Validate an HTTP `Host` header value (`host` or `host:port`, including
+bracketed IPv6 `[::1]` / `[::1]:port`) against `_is_loopback_host`. Used on
+loopback-bound servers to block DNS-rebinding attacks from untrusted origins.
+"""
+function _is_loopback_host_header(host_header::AbstractString)::Bool
+    h = strip(String(host_header))
+    isempty(h) && return false
+    host_part = if startswith(h, '[')
+        close_idx = findfirst(']', h)
+        close_idx === nothing && return false
+        rest = h[nextind(h, close_idx):end]
+        if !isempty(rest)
+            startswith(rest, ':') || return false
+            port_str = rest[2:end]
+            (!isempty(port_str) && all(c -> '0' <= c <= '9', port_str)) || return false
+        end
+        inner = h[2:prevind(h, close_idx)]
+        occursin(':', inner) || return false
+        inner
+    else
+        colon_idx = findlast(':', h)
+        if colon_idx !== nothing && findfirst(':', h) == colon_idx
+            port_str = h[nextind(h, colon_idx):end]
+            (!isempty(port_str) && all(c -> '0' <= c <= '9', port_str)) || return false
+            h[1:prevind(h, colon_idx)]
+        else
+            h
+        end
+    end
+    return _is_loopback_host(host_part)
+end
+
+function _strip_trailing_sep(p::String)::String
+    sep = Base.Filesystem.pathsep()
+    while length(p) > length(sep) && endswith(p, sep)
+        np = chop(p; tail=length(sep))
+        isempty(np) && break
+        if Sys.iswindows() && length(np) == 2 && np[2] == ':'
+            break
+        end
+        p = np
+    end
+    return p
+end
+
+function _canonicalize_path(path::AbstractString; _depth::Int=0)::String
+    _depth >= 32 && throw(ArgumentError("Too many levels of symbolic links while resolving path: $path"))
+    abs_p = _strip_trailing_sep(abspath(String(path)))
+    cur = abs_p
+    tail = String[]
+    while !ispath(cur)
+        if islink(cur)
+            link_target = readlink(cur)
+            parent_dir = dirname(cur)
+            resolved_target = isabspath(link_target) ? link_target : joinpath(parent_dir, link_target)
+            rejoined = isempty(tail) ? resolved_target : joinpath(resolved_target, reverse(tail)...)
+            return _canonicalize_path(rejoined; _depth=_depth + 1)
+        end
+        parent = _strip_trailing_sep(dirname(cur))
+        parent == cur && break
+        push!(tail, basename(cur))
+        cur = parent
+    end
+    base = ispath(cur) ? _strip_trailing_sep(realpath(cur)) : cur
+    return isempty(tail) ? base : _strip_trailing_sep(joinpath(base, reverse(tail)...))
+end
+
+"""
+    _path_within(child::AbstractString, parent::AbstractString; strict::Bool=false) -> Bool
+
+Return `true` when `child`, after `abspath` normalization and symlink resolution
+of existing path ancestors (including dangling symlinks), lies inside `parent`
+(or equals `parent` when `strict=false`). Handles trailing path separators and
+filesystem roots cleanly, and prevents sibling-directory prefix spoofing (e.g.
+`/root_dir_evil` is **not** considered inside `/root_dir`).
+"""
+function _path_within(child::AbstractString, parent::AbstractString; strict::Bool=false)::Bool
+    c = _canonicalize_path(child)
+    p = _canonicalize_path(parent)
+    if c == p
+        return !strict
+    end
+    sep = Base.Filesystem.pathsep()
+    prefix = endswith(p, sep) ? p : (p * sep)
+    return startswith(c, prefix)
 end
 
 # ---------------------------------------------------------------------------
@@ -97,6 +214,16 @@ function _error_response(status::Int, msg::AbstractString)
 end
 
 function _parse_json_body(req::HTTP.Request)
+    # CSRF mitigation: require an explicit application/json media type. Browsers
+    # cannot send that from a plain <form> or a string-body fetch() without a CORS
+    # preflight, which this server never answers with Access-Control-Allow-* headers,
+    # so cross-site requests from any website the user visits get rejected here.
+    ct = lowercase(strip(String(HTTP.header(req, "Content-Type"))))
+    media_type = strip(first(split(ct, ';'; limit=2)))
+    media_type == "application/json" || throw(ServerError(
+        415,
+        "POST endpoints require Content-Type: application/json (got $(isempty(ct) ? "missing" : "'$(ct)'"))",
+    ))
     raw = String(copy(req.body))
     isempty(strip(raw)) && return Dict{String, Any}()
     try
@@ -380,9 +507,8 @@ function _serve_static(state::ServerState, raw_path::AbstractString)
 
     rel = (decoded == "/" || isempty(decoded)) ? "index.html" : lstrip(decoded, '/')
     full = normpath(abspath(joinpath(state.web_dir, rel)))
-    web_prefix = rstrip(state.web_dir, '/') * "/"
 
-    if full != state.web_dir && !startswith(full, web_prefix)
+    if !_path_within(full, state.web_dir)
         return _error_response(403, "Forbidden path")
     end
 
@@ -426,8 +552,8 @@ function _handle_open(state::ServerState, req::HTTP.Request)
         end
     end
 
-    rel = if startswith(abs_path, rstrip(state.root_dir, '/') * "/")
-        replace(relpath(abs_path, state.root_dir), '\\' => '/')
+    rel = if _path_within(abs_path, state.root_dir; strict=true)
+        replace(relpath(_canonicalize_path(abs_path), _canonicalize_path(state.root_dir)), '\\' => '/')
     else
         basename(abs_path)
     end
@@ -1046,18 +1172,29 @@ function _handle_export(state::ServerState, req::HTTP.Request)
     params = _parse_pipeline_params(body; default_preview_max_dim=0, force_full_res=true)
 
     raw_out = strip(string(get(body, "out_path", "")))
+    occursin('\0', raw_out) && throw(ServerError(400, "Invalid out_path: contains null byte"))
     out_path = if isempty(raw_out)
         ext = fmt == :jpeg ? "jpg" : (fmt == :auto ? "tiff" : String(fmt))
         base = first(splitext(basename(path)))
-        exports_dir = joinpath(state.root_dir, "exports")
-        mkpath(exports_dir)
-        joinpath(exports_dir, "$(base)_$(engine)_$(params.demosaic).$(ext)")
+        joinpath(state.root_dir, "exports", "$(base)_$(engine)_$(params.demosaic).$(ext)")
     else
         expanded = expanduser(raw_out)
         full = isabspath(expanded) ? expanded : joinpath(state.root_dir, expanded)
-        mkpath(dirname(abspath(full)))
-        full
+        abspath(full)
     end
+
+    # Sandbox writes: exported images must land strictly inside the served root
+    # directory (default target is <root>/exports/) and never target a directory.
+    # Symlinks along the path are resolved so symlink escapes are blocked.
+    label = isempty(raw_out) ? out_path : raw_out
+    _path_within(out_path, state.root_dir; strict=true) || throw(ServerError(
+        400,
+        "out_path must be strictly inside the server root directory ($(state.root_dir)): $label",
+    ))
+    isdir(out_path) && throw(ServerError(
+        400,
+        "out_path must be a file path, not an existing directory: $label",
+    ))
 
     t0 = time_ns()
     res = convert_dng(path; params=params, engine=engine, output_bps=(bit_depth >= 16 ? 16 : 8))
@@ -1088,6 +1225,15 @@ end
 
 function _route_request(state::ServerState, req::HTTP.Request)
     try
+        # DNS-rebinding mitigation: when bound to loopback only, reject requests
+        # whose Host header is not a loopback host (e.g. evil.com rebinding to 127.0.0.1).
+        if !state.allow_remote
+            host_hdr = String(HTTP.header(req, "Host"))
+            if !isempty(strip(host_hdr)) && !_is_loopback_host_header(host_hdr)
+                return _error_response(403, "Forbidden Host header for loopback server: $(host_hdr)")
+            end
+        end
+
         uri = HTTP.URI(req.target)
         path = uri.path
         method = uppercase(String(req.method))
@@ -1259,38 +1405,54 @@ function _shutdown_server(srv::HTTP.Server; grace_seconds::Float64=0.5, sig_coun
 end
 
 """
-    serve(; dir::AbstractString=pwd(), host::AbstractString="127.0.0.1", port::Int=8080, async::Bool=false)
+    serve(; dir::AbstractString=pwd(), host::AbstractString="127.0.0.1", port::Int=8080,
+           async::Bool=false, allow_remote::Bool=false)
 
 Start the local DngExplorer HTTP server serving the Zero-Build Dark-Studio Web UI and
 REST/binary API for DNG inspection, raw analysis, and conversion.
 
+This server exposes local-file read and conversion APIs, so by default it refuses to
+bind to any non-loopback host (`localhost`, `127.0.0.0/8`, `::1`). Pass
+`allow_remote=true` (CLI: `--allow-remote`) to explicitly opt in to binding a public
+interface and exposing those APIs to the network.
+
 When `async=true`, returns the running `HTTP.Server` instance (supports `port=0` for an
 ephemeral port) so callers and tests can cleanly stop it via `close(srv)`.
 """
-function serve(;
-    dir::AbstractString=pwd(),
-    host::AbstractString="127.0.0.1",
-    port::Int=8080,
-    async::Bool=false,
-)
-    state = ServerState(dir)
+function serve(; dir::AbstractString=pwd(), host::AbstractString="127.0.0.1", port::Int=8080, async::Bool=false, allow_remote::Bool=false)
+    host_str = strip(String(host))
+    is_loopback = _is_loopback_host(host_str)
+    if !allow_remote && !is_loopback
+        throw(ArgumentError(
+            "Refusing to bind non-loopback host '$(host_str)'. This server exposes local " *
+            "file read/convert APIs; binding a public interface would expose them to " *
+            "the network. Pass allow_remote=true (CLI: --allow-remote) to override.",
+        ))
+    end
+    state = ServerState(dir; allow_remote=allow_remote)
     handler = req -> _route_request(state, req)
 
     if async
-        return HTTP.serve!(handler, String(host), port; verbose=false)
+        return HTTP.serve!(handler, host_str, port; verbose=false)
     end
 
     Base.exit_on_sigint(false)
-    srv = HTTP.serve!(handler, String(host), port; verbose=false)
+    srv = HTTP.serve!(handler, host_str, port; verbose=false)
     sig_watcher = _start_sigint_watcher()
     actual_port = try
         Int(srv.bound_port)
     catch
         port
     end
-    println("DngExplorer.jl Web Explorer running at http://$(host):$(actual_port)")
+    url_host = (occursin(':', host_str) && !startswith(host_str, '[')) ? "[$(host_str)]" : host_str
+    println("DngExplorer.jl Web Explorer running at http://$(url_host):$(actual_port)")
     println("  Root directory: $(state.root_dir)")
     println("  Web assets:     $(state.web_dir)")
+    if allow_remote && !is_loopback
+        println("  WARNING: Bound to non-loopback host '$(host_str)' (--allow-remote). " *
+                "Unauthenticated local .DNG read APIs (including paths outside --dir) " *
+                "and export APIs (within --dir) are exposed to the network.")
+    end
     println("  Press Ctrl+C to stop.")
     flush(stdout)
 

@@ -744,9 +744,15 @@ end
                 verify_png_bytes(base64decode(b64_roi))
             end
 
-            # POST /api/dng/export to temporary directory
-            mktempdir() do tmpdir
-                out_file = joinpath(tmpdir, "api_export_test.png")
+            # POST /api/dng/export inside the server root directory (absolute & relative out_path)
+            export_dir = joinpath(SAMPLE_DIR, "exports")
+            export_dir_existed = isdir(export_dir)
+            out_file = joinpath(export_dir, "runtests_api_export.png")
+            rel_out_file = joinpath(export_dir, "runtests_api_export_rel.png")
+            try
+                isfile(out_file) && rm(out_file; force=true)
+                isfile(rel_out_file) && rm(rel_out_file; force=true)
+
                 payload = JSON.json(Dict(
                     "file" => "m240/L1002699.DNG",
                     "engine" => "julia",
@@ -767,7 +773,101 @@ end
                 @test isfile(out_file) && filesize(out_file) == j_exp["file_size"]
                 @test j_exp["file_size"] > 1000
                 verify_png_bytes(read(out_file))
+
+                # Relative out_path inside server root
+                r_exp_rel = HTTP.post(
+                    "$base/api/dng/export",
+                    ["Content-Type" => "application/json"],
+                    JSON.json(Dict(
+                        "file" => "m240/L1002699.DNG",
+                        "engine" => "julia",
+                        "format" => "png",
+                        "bit_depth" => 8,
+                        "demosaic" => "half",
+                        "out_path" => "exports/runtests_api_export_rel.png",
+                    ));
+                    status_exception=false,
+                )
+                @test r_exp_rel.status == 200
+                @test isfile(rel_out_file)
+                verify_png_bytes(read(rel_out_file))
+            finally
+                rm(out_file; force=true)
+                rm(rel_out_file; force=true)
+                if !export_dir_existed && isdir(export_dir) && isempty(readdir(export_dir))
+                    rm(export_dir; force=true)
+                end
             end
+
+            # Security: out_path escaping root, targeting root itself, or targeting an existing dir is rejected
+            mktempdir() do tmpdir
+                sibling_evil = rstrip(abspath(SAMPLE_DIR), '/') * "_evil/evil.png"
+                for evil in (
+                    joinpath(tmpdir, "evil.png"),
+                    joinpath(SAMPLE_DIR, "..", "..", "evil.png"),
+                    "../../evil.png",
+                    sibling_evil,
+                    ".",
+                    SAMPLE_DIR,
+                    "m240",
+                )
+                    r_outside = HTTP.post(
+                        "$base/api/dng/export",
+                        ["Content-Type" => "application/json"],
+                        JSON.json(Dict(
+                            "file" => "m240/L1002699.DNG",
+                            "format" => "png",
+                            "out_path" => evil,
+                        ));
+                        status_exception=false,
+                    )
+                    @test r_outside.status == 400
+                    @test haskey(JSON.parse(String(r_outside.body)), "error")
+                end
+            end
+            @test !isfile(joinpath(SAMPLE_DIR, "..", "..", "evil.png"))
+
+            # Security: POST endpoints require exact application/json media type (CSRF mitigation)
+            for (endpoint, hdrs, body_str) in (
+                ("/api/dng/pipeline/render", ["Content-Type" => "text/plain"], JSON.json(Dict("file" => "m240/L1002699.DNG", "preview_max_dim" => 64))),
+                ("/api/dng/pipeline/render", ["Content-Type" => "application/json-evil"], JSON.json(Dict("file" => "m240/L1002699.DNG", "preview_max_dim" => 64))),
+                ("/api/dng/export", ["Content-Type" => "application/x-www-form-urlencoded"], "file=m240/L1002699.DNG"),
+                ("/api/open", Pair{String, String}[], JSON.json(Dict("path" => M240_PATH))),
+            )
+                r_badct = HTTP.post(
+                    "$base$endpoint",
+                    hdrs,
+                    body_str;
+                    status_exception=false,
+                )
+                @test r_badct.status == 415
+                @test haskey(JSON.parse(String(r_badct.body)), "error")
+            end
+
+            # Parameterized application/json; charset=utf-8 is accepted
+            r_ct_charset = HTTP.post(
+                "$base/api/open",
+                ["Content-Type" => "application/json; charset=utf-8"],
+                JSON.json(Dict("path" => M240_PATH));
+                status_exception=false,
+            )
+            @test r_ct_charset.status == 200
+
+            # Security: DNS-rebinding mitigation rejects non-loopback Host headers on loopback server
+            r_rebind = HTTP.get(
+                "$base/api/files",
+                ["Host" => "evil.com:$port"];
+                status_exception=false,
+            )
+            @test r_rebind.status == 403
+            @test haskey(JSON.parse(String(r_rebind.body)), "error")
+
+            r_loopback_hdr = HTTP.get(
+                "$base/api/files",
+                ["Host" => "localhost:$port"];
+                status_exception=false,
+            )
+            @test r_loopback_hdr.status == 200
 
             # Error handling: 400 & 404 JSON error responses
             r_missing = HTTP.get("$base/api/dng/structure"; status_exception=false)
@@ -806,6 +906,139 @@ end
             @test haskey(JSON.parse(String(r_open_404.body)), "error")
         finally
             close(srv)
+        end
+    end
+
+    # =========================================================================
+    # 8. Security Guards (loopback binding/Host gate & path helpers)
+    # =========================================================================
+    @testset "8. Security Guards" begin
+        # Non-loopback hosts are refused before any socket is opened (async=true prevents hang on regression)
+        for bad_host in ("0.0.0.0", "10.0.0.1", "192.168.1.50", "192.0.2.55", "example.com")
+            @test_throws ArgumentError begin
+                srv_bad = DngExplorer.serve(; dir=SAMPLE_DIR, host=bad_host, port=0, async=true)
+                close(srv_bad)
+            end
+        end
+
+        # Loopback hosts (including padded whitespace) bind fine
+        for h in ("127.0.0.1", " 127.0.0.1 ", "localhost")
+            srv_h = DngExplorer.serve(; dir=SAMPLE_DIR, host=h, port=0, async=true)
+            try
+                @test get_server_port(srv_h) > 0
+            finally
+                close(srv_h)
+            end
+        end
+
+        # IPv6 loopback binds when supported by the OS (skip only on IPv6-disabled hosts)
+        try
+            srv_v6 = DngExplorer.serve(; dir=SAMPLE_DIR, host="::1", port=0, async=true)
+            try
+                @test get_server_port(srv_v6) > 0
+            finally
+                close(srv_v6)
+            end
+        catch e
+            e isa Base.IOError || rethrow(e)
+        end
+
+        # allow_remote=true permits non-loopback Host headers and lifts the bind gate
+        srv_ok = DngExplorer.serve(; dir=SAMPLE_DIR, host="127.0.0.1", port=0, async=true, allow_remote=true)
+        try
+            p_ok = get_server_port(srv_ok)
+            @test p_ok > 0
+            r_remote_hdr = HTTP.get(
+                "http://127.0.0.1:$p_ok/api/files",
+                ["Host" => "myserver.local:$p_ok"];
+                status_exception=false,
+            )
+            @test r_remote_hdr.status == 200
+        finally
+            close(srv_ok)
+        end
+
+        try
+            srv_remote = DngExplorer.serve(; dir=SAMPLE_DIR, host="0.0.0.0", port=0, async=true, allow_remote=true)
+            try
+                @test get_server_port(srv_remote) > 0
+            finally
+                close(srv_remote)
+            end
+        catch e
+            e isa Base.IOError || rethrow(e)
+        end
+
+        # Trailing slash on server root dir does not break export write sandbox
+        mktempdir() do tmp_root
+            srv_slash = DngExplorer.serve(; dir=tmp_root * "/", host="127.0.0.1", port=0, async=true)
+            try
+                p_slash = get_server_port(srv_slash)
+                r_sl = HTTP.post(
+                    "http://127.0.0.1:$p_slash/api/dng/export",
+                    ["Content-Type" => "application/json"],
+                    JSON.json(Dict(
+                        "file" => M240_PATH,
+                        "engine" => "julia",
+                        "format" => "png",
+                        "bit_depth" => 8,
+                        "demosaic" => "half",
+                        "out_path" => "exports/trailing_slash_test.png",
+                    ));
+                    status_exception=false,
+                )
+                @test r_sl.status == 200
+                @test isfile(joinpath(tmp_root, "exports", "trailing_slash_test.png"))
+            finally
+                close(srv_slash)
+            end
+        end
+
+        # Internal helpers behave as documented
+        @test DngExplorer._is_loopback_host("127.0.0.1")
+        @test DngExplorer._is_loopback_host("127.9.9.9")
+        @test DngExplorer._is_loopback_host("localhost")
+        @test DngExplorer._is_loopback_host("::1")
+        @test !DngExplorer._is_loopback_host("0.0.0.0")
+        @test !DngExplorer._is_loopback_host("10.1.2.3")
+        @test !DngExplorer._is_loopback_host("192.168.0.5")
+        @test !DngExplorer._is_loopback_host("8.8.8.8")
+        @test !DngExplorer._is_loopback_host("myhost.local")
+
+        @test DngExplorer._is_loopback_host_header("127.0.0.1")
+        @test DngExplorer._is_loopback_host_header("127.0.0.1:8080")
+        @test DngExplorer._is_loopback_host_header("localhost:8080")
+        @test DngExplorer._is_loopback_host_header("[::1]:8080")
+        @test DngExplorer._is_loopback_host_header("[::1]")
+        @test !DngExplorer._is_loopback_host_header("")
+        @test !DngExplorer._is_loopback_host_header("evil.com:8080")
+        @test !DngExplorer._is_loopback_host_header("localhost.evil.com:8080")
+        @test !DngExplorer._is_loopback_host_header("127.0.0.1:abc")
+        @test !DngExplorer._is_loopback_host_header("[::1]evil:8080")
+        @test !DngExplorer._is_loopback_host_header("[127.0.0.1]:8080")
+
+        @test DngExplorer._path_within("/a/b/c", "/a/b")
+        @test DngExplorer._path_within("/a/b/c", "/a/b/")
+        @test DngExplorer._path_within("/a/b", "/a/b")
+        @test !DngExplorer._path_within("/a/b", "/a/b"; strict=true)
+        @test DngExplorer._path_within("/a/b", "/")
+        @test DngExplorer._path_within("/a/b", "/"; strict=true)
+        @test !DngExplorer._path_within("/", "/"; strict=true)
+        @test !DngExplorer._path_within("/a/bbaz/x", "/a/b")
+        @test !DngExplorer._path_within("/a/b/../c", "/a/b")
+        @test !DngExplorer._path_within("/etc/passwd", "/a/b")
+
+        # Symlink escapes (existing target & dangling symlink) are rejected
+        @static if !Sys.iswindows()
+            mktempdir() do d_root
+                mktempdir() do d_out
+                    symlink(d_out, joinpath(d_root, "escape_dir"))
+                    symlink(joinpath(d_out, "future.png"), joinpath(d_root, "dangling.png"))
+                    @test DngExplorer._path_within(joinpath(d_root, "exports", "ok.png"), d_root; strict=true)
+                    @test !DngExplorer._path_within(joinpath(d_root, "escape_dir", "evil.png"), d_root; strict=true)
+                    @test !DngExplorer._path_within(joinpath(d_root, "dangling.png"), d_root; strict=true)
+                end
+            end
         end
     end
 
