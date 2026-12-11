@@ -818,6 +818,7 @@ function _handle_calibration(state::ServerState, q::AbstractDict)
         "camera_to_p3" => _mat_to_rows(c.camera_to_p3),
         "profile_tone_curve" => [[_safe_num(pt[1]), _safe_num(pt[2])] for pt in c.profile_tone_curve],
         "opcodes" => _normalize_opcodes(c.opcodes),
+        "has_warp_opcode" => has_warp_opcode(c),
     ))
 end
 
@@ -866,7 +867,17 @@ function _handle_raw_stats(state::ServerState, q::AbstractDict)
         "hist_edges" => [_safe_num(e) for e in analysis.hist_edges],
         "hist_linear" => analysis.hist_linear,
         "hist_log" => analysis.hist_log,
+        "has_warp_opcode" => has_warp_opcode(calib),
     ))
+end
+
+function _parse_bool_param(params::AbstractDict, key::String, default::Bool=false)::Bool
+    val = get(params, key, nothing)
+    val === nothing && return default
+    val isa Bool && return val
+    s = lowercase(strip(string(val)))
+    isempty(s) && return default
+    return s in ("1", "true", "yes", "on")
 end
 
 const _VALID_RAW_MODES = (:bayer_color, :raw_gray, :channel_r, :channel_g1, :channel_g2, :channel_b)
@@ -886,12 +897,13 @@ function _handle_raw_view(state::ServerState, q::AbstractDict)
     w = _parse_int_param(q, "w", 0)
     h = _parse_int_param(q, "h", 0)
     out_w = clamp(_parse_int_param(q, "out_w", 1024), 2, 4096)
+    apply_warp = _parse_bool_param(q, "apply_warp", false)
 
     doc = _get_doc(state, path)
     calib = _get_calib(state, path, doc)
     raw = decode_raw(path)
 
-    img = render_raw_view(raw, calib; mode=mode, x=x, y=y, w=w, h=h, out_w=out_w, stretch=stretch)
+    img = render_raw_view(raw, calib; mode=mode, x=x, y=y, w=w, h=h, out_w=out_w, stretch=stretch, apply_warp=apply_warp)
     png_bytes = encode_png_bytes(img)
     return HTTP.Response(
         200,
@@ -912,6 +924,9 @@ function _handle_raw_probe(state::ServerState, q::AbstractDict)
     path = _resolve_dng_path(state, file_param)
     x = _parse_int_param(q, "x", 0)
     y = _parse_int_param(q, "y", 0)
+    mode = Symbol(lowercase(strip(string(get(q, "mode", "bayer_color")))))
+    mode in _VALID_RAW_MODES || (mode = :bayer_color)
+    apply_warp = _parse_bool_param(q, "apply_warp", false)
 
     doc = _get_doc(state, path)
     calib = _get_calib(state, path, doc)
@@ -919,7 +934,7 @@ function _handle_raw_probe(state::ServerState, q::AbstractDict)
 
     cx = clamp(x, 0, max(0, raw.width - 1))
     cy = clamp(y, 0, max(0, raw.height - 1))
-    p = probe_pixel(raw, calib, cx, cy)
+    p = probe_pixel(raw, calib, cx, cy; mode=mode, apply_warp=apply_warp)
 
     return _json_response(Dict{String, Any}(
         "x" => p.x,
@@ -1020,6 +1035,7 @@ function _parse_pipeline_params(body::AbstractDict; default_preview_max_dim::Int
     tone_curve in _VALID_TONE_CURVES || throw(ServerError(400, "Invalid tone_curve: $tone_curve"))
 
     apply_crop = Bool(get(body, "apply_crop", true))
+    apply_warp = Bool(get(body, "apply_warp", false))
     preview_max_dim = force_full_res ? 0 : max(0, Int(get(body, "preview_max_dim", default_preview_max_dim)))
 
     crop_rect = nothing
@@ -1038,6 +1054,7 @@ function _parse_pipeline_params(body::AbstractDict; default_preview_max_dim::Int
         color_space = color_space,
         tone_curve = tone_curve,
         apply_crop = apply_crop,
+        apply_warp = apply_warp,
         preview_max_dim = preview_max_dim,
         crop_rect = crop_rect,
     )

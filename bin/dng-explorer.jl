@@ -34,6 +34,7 @@ Commands:
             --quality <1..100>         JPEG quality (default: 92)
             --no-baseline-exposure     Disable DNG BaselineExposure offset
             --no-crop                  Disable DefaultCropOrigin/DefaultCropSize cropping
+            --warp                     Apply embedded DNG lens warp opcode (WarpRectilinear / WarpFisheye)
 
   -h, --help
           Show this help message.
@@ -319,6 +320,7 @@ function cmd_convert(args::Vector{String})
     quality = 92
     apply_baseline = true
     apply_crop = true
+    apply_warp = false
 
     i = 1
     while i <= length(args)
@@ -375,6 +377,8 @@ function cmd_convert(args::Vector{String})
             apply_baseline = false
         elseif a == "--no-crop"
             apply_crop = false
+        elseif a == "--warp"
+            apply_warp = true
         elseif startswith(a, "-")
             println(stderr, "Unknown option for convert: $a")
             return 1
@@ -445,6 +449,7 @@ function cmd_convert(args::Vector{String})
         color_space = colorspace,
         tone_curve = tone,
         apply_crop = apply_crop,
+        apply_warp = apply_warp,
         preview_max_dim = 0,
     )
 

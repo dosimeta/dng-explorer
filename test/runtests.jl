@@ -1042,4 +1042,119 @@ end
         end
     end
 
+    # =========================================================================
+    # 9. DNG Geometric Warp Opcodes (WarpRectilinear — Q3 sample)
+    # =========================================================================
+    @testset "9. DNG Geometric Warp Opcodes" begin
+        q3_doc = parse_dng(Q3_PATH)
+        q3_calib = extract_calibration(q3_doc)
+        m240_doc = parse_dng(M240_PATH)
+        m240_calib = extract_calibration(m240_doc)
+
+        @test has_warp_opcode(q3_doc)
+        @test has_warp_opcode(q3_calib)
+        @test !has_warp_opcode(m240_doc)
+        @test !has_warp_opcode(m240_calib)
+
+        q3_raw = decode_raw(Q3_PATH)
+
+        # Bayer pipeline stages (:raw_norm, :white_balance) must NOT apply geometric warp
+        p_bayer_off = run_pipeline(q3_raw, q3_calib, PipelineParams(stage=:raw_norm, preview_max_dim=512, apply_warp=false))
+        p_bayer_on  = run_pipeline(q3_raw, q3_calib, PipelineParams(stage=:raw_norm, preview_max_dim=512, apply_warp=true))
+        @test p_bayer_off.image == p_bayer_on.image
+
+        # Post-demosaic stage (:final) DOES apply WarpRectilinear and records lens_warp timing
+        p_off = run_pipeline(q3_raw, q3_calib, PipelineParams(stage=:final, demosaic=:half, preview_max_dim=600, apply_warp=false))
+        p_on  = run_pipeline(q3_raw, q3_calib, PipelineParams(stage=:final, demosaic=:half, preview_max_dim=600, apply_warp=true))
+        @test size(p_off.image) == size(p_on.image)
+        @test any(first(t) == "lens_warp" for t in p_on.timings_ms)
+        @test !any(first(t) == "lens_warp" for t in p_off.timings_ms)
+        # Corner region shifts noticeably while image remains well-behaved in [0, 1]
+        @test maximum(abs.(p_on.image[1:60, 1:60, :] .- p_off.image[1:60, 1:60, :])) > 0.05f0
+        @test all(x -> 0.0f0 <= x <= 1.0f0, p_on.image)
+
+        # ROI detail render with apply_warp=true on a corner tile
+        roi_off = DngExplorer.render_pipeline_roi(q3_raw, q3_calib, PipelineParams(stage=:final, demosaic=:malvar, apply_warp=false), (120, 120, 128, 128))
+        roi_on  = DngExplorer.render_pipeline_roi(q3_raw, q3_calib, PipelineParams(stage=:final, demosaic=:malvar, apply_warp=true), (120, 120, 128, 128))
+        @test size(roi_on.image) == (128, 128, 3)
+        @test any(first(t) == "lens_warp" for t in roi_on.timings_ms)
+        @test maximum(abs.(roi_on.image .- roi_off.image)) > 0.05f0
+
+        # Raw sensor views: :bayer_color is NEVER warped; non-Bayer modes ARE warped
+        rv_bayer_off = render_raw_view(q3_raw, q3_calib; mode=:bayer_color, out_w=320, apply_warp=false)
+        rv_bayer_on  = render_raw_view(q3_raw, q3_calib; mode=:bayer_color, out_w=320, apply_warp=true)
+        @test rv_bayer_off == rv_bayer_on
+
+        for m in (:raw_gray, :channel_r, :channel_g1, :channel_b)
+            rv_off = render_raw_view(q3_raw, q3_calib; mode=m, out_w=320, apply_warp=false)
+            rv_on  = render_raw_view(q3_raw, q3_calib; mode=m, out_w=320, apply_warp=true)
+            @test size(rv_off) == size(rv_on)
+            @test any(rv_off .!= rv_on)
+        end
+
+        # probe_pixel maps warped non-Bayer corner coords inward, but leaves :bayer_color unchanged
+        pr_bayer = probe_pixel(q3_raw, q3_calib, 100, 100; mode=:bayer_color, apply_warp=true)
+        @test pr_bayer.x == 100 && pr_bayer.y == 100
+        pr_warped = probe_pixel(q3_raw, q3_calib, 100, 100; mode=:channel_r, apply_warp=true)
+        @test pr_warped.x > 100 && pr_warped.y > 100
+
+        # HTTP API endpoints expose has_warp_opcode and accept apply_warp
+        srv_w = DngExplorer.serve(; dir=SAMPLE_DIR, host="127.0.0.1", port=0, async=true)
+        try
+            pw = get_server_port(srv_w)
+            bw = "http://127.0.0.1:$pw"
+
+            r_cal_q3 = HTTP.get("$bw/api/dng/calibration?file=q3/Q1002754.DNG")
+            @test r_cal_q3.status == 200
+            @test JSON.parse(String(r_cal_q3.body))["has_warp_opcode"] == true
+
+            r_cal_m240 = HTTP.get("$bw/api/dng/calibration?file=m240/L1002699.DNG")
+            @test r_cal_m240.status == 200
+            @test JSON.parse(String(r_cal_m240.body))["has_warp_opcode"] == false
+
+            r_stats_q3 = HTTP.get("$bw/api/dng/raw/stats?file=q3/Q1002754.DNG")
+            @test r_stats_q3.status == 200
+            @test JSON.parse(String(r_stats_q3.body))["has_warp_opcode"] == true
+
+            r_rv = HTTP.get("$bw/api/dng/raw/view?file=q3/Q1002754.DNG&mode=channel_g1&out_w=256&apply_warp=1")
+            @test r_rv.status == 200
+            verify_png_bytes(r_rv.body)
+
+            r_pipe = HTTP.post(
+                "$bw/api/dng/pipeline/render",
+                ["Content-Type" => "application/json"],
+                JSON.json(Dict(
+                    "file" => "q3/Q1002754.DNG",
+                    "engine" => "julia",
+                    "stage" => "final",
+                    "demosaic" => "half",
+                    "apply_warp" => true,
+                    "preview_max_dim" => 512,
+                )),
+            )
+            @test r_pipe.status == 200
+            j_pipe = JSON.parse(String(r_pipe.body))
+            @test any(t["stage"] == "lens_warp" for t in j_pipe["timings"])
+            verify_png_bytes(base64decode(split(j_pipe["image_data_url"], ","; limit=2)[2]))
+
+            r_lr = HTTP.post(
+                "$bw/api/dng/pipeline/render",
+                ["Content-Type" => "application/json"],
+                JSON.json(Dict(
+                    "file" => "q3/Q1002754.DNG",
+                    "engine" => "libraw",
+                    "stage" => "final",
+                    "apply_warp" => true,
+                    "preview_max_dim" => 512,
+                )),
+            )
+            @test r_lr.status == 200
+            j_lr = JSON.parse(String(r_lr.body))
+            @test any(t["stage"] == "slice_and_warp" for t in j_lr["timings"])
+            verify_png_bytes(base64decode(split(j_lr["image_data_url"], ","; limit=2)[2]))
+        finally
+            close(srv_w)
+        end
+    end
+
 end

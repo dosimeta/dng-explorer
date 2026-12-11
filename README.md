@@ -105,9 +105,9 @@ julia -t auto --project=. bin/dng-explorer.jl inspect sample-images/q3/Q1002754.
 Convert a DNG to PNG (8-bit or 16-bit), 16-bit TIFF, or JPEG using either the pure-Julia pipeline or LibRaw:
 
 ```bash
-# Pure-Julia Malvar-He-Cutler 5x5 demosaic -> PNG
+# Pure-Julia Malvar-He-Cutler 5x5 demosaic + embedded DNG lens warp -> PNG
 julia -t auto --project=. bin/dng-explorer.jl convert sample-images/q3/Q1002754.DNG \
-  -o out.png --demosaic malvar --ev 0.0 --tone srgb --colorspace srgb
+  -o out.png --demosaic malvar --warp --ev 0.0 --tone srgb --colorspace srgb
 
 # 16-bit TIFF export
 julia -t auto --project=. bin/dng-explorer.jl convert sample-images/m240/L1002699.DNG \
@@ -148,6 +148,7 @@ params = PipelineParams(
     exposure_ev = 0.0f0,
     color_space = :srgb,      # :srgb | :display_p3 | :camera_raw
     tone_curve = :srgb,       # :srgb | :linear | :filmic | :profile
+    apply_warp = true,        # apply embedded WarpRectilinear / WarpFisheye opcodes
     preview_max_dim = 0,      # 0 = full resolution
 )
 res = run_pipeline(raw, calib, params)

@@ -61,7 +61,7 @@ The raw canvas is a **visualisation** of those DNs: the viewer normalizes each p
 
 ## 2. The viewer toolbar
 
-The toolbar sits above the canvas: **View**, **Stretch**, **Zoom**, and **CFA Grid (≥8×)**.
+The toolbar sits above the canvas: **View**, **Stretch**, **Zoom**, **CFA Grid (≥8×)**, and **Apply Lens Warp**.
 
 ### 2.1 View modes
 
@@ -109,6 +109,14 @@ A checkbox, **on by default**:
 - At **zoom ≥ 4×** the photosite under the cursor is outlined with a bold white box (independent of the checkbox).
 
 The labels follow the same `G1`/`G2` rule as the server (green on the R row = `G1`), so they are the quickest way to **verify the CFA phase**: at 16×, read the four labels of any 2×2 cell.
+
+### 2.5 Apply Lens Warp (non-Bayer views)
+
+When the DNG contains a geometric warp opcode (`WarpRectilinear` or `WarpFisheye`, inspectable in [Tab 3 → DNG Opcode Lists](03-previews-and-calibration.md#warp-vector-field--chromatic-δ-rb-visualization)), the **Apply Lens Warp** checkbox lets you view the distortion-corrected geometry directly on any **non-Bayer** view:
+
+- **Enabled on:** `Raw Gray`, `R`, `G1`, `G2`, and `B` (each color channel uses its own warp plane — Plane 0 for `R`, Plane 1 for `G1`/`G2`/`Raw Gray`, Plane 2 for `B`).
+- **Disabled on:** `Bayer Mosaic` (warping an interleaved CFA mosaic would destroy the 2×2 Bayer grid) and on DNGs without a warp opcode.
+- While active, the 1:1 **CFA Grid (≥8×)** overlay is hidden (since warped pixels no longer sit on the raw sensor lattice), the Navigator Minimap updates to match the warped frame, and the **Live Pixel Probe** inverse-maps your hovered coordinate back to the underlying raw sensor photosite.
 
 ---
 

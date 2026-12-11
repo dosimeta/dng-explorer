@@ -1279,12 +1279,98 @@ input[type="range"] {
   padding: 12px;
 }
 
+.opcode-list-card.has-warp {
+  grid-column: 1 / -1;
+}
+
 .opcode-item {
   margin-top: 8px;
   padding: 9px 10px;
   background: var(--bg-input);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-sm);
+}
+
+.opcode-warp-layout {
+  display: grid;
+  grid-template-columns: minmax(320px, 1.4fr) minmax(260px, 1fr);
+  gap: 14px;
+  margin-top: 10px;
+  align-items: start;
+}
+
+@media (max-width: 960px) {
+  .opcode-warp-layout {
+    grid-template-columns: 1fr;
+  }
+}
+
+.warp-vis-col {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.warp-vis-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.warp-canvas-wrap {
+  background: #000000;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  cursor: zoom-in;
+  display: flex;
+  justify-content: center;
+}
+
+.warp-vector-canvas {
+  display: block;
+  max-width: 100%;
+  max-height: 540px;
+  width: auto;
+  height: auto;
+}
+
+.warp-vis-legend {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  font-size: 11px;
+}
+
+.warp-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.warp-swatch-solid {
+  display: inline-block;
+  width: 14px;
+  height: 0;
+  border-top: 1.5px solid rgba(255, 255, 255, 0.72);
+}
+
+.warp-swatch-dashed {
+  display: inline-block;
+  width: 14px;
+  height: 0;
+  border-top: 1.5px dashed #38bdf8;
+}
+
+.warp-vis-stats {
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.opcode-item-warp .opcode-params-pre {
+  max-height: 440px;
 }
 
 .opcode-params-pre {
@@ -1297,6 +1383,11 @@ input[type="range"] {
   color: var(--text-secondary);
   overflow-x: auto;
   max-height: 160px;
+}
+
+.checkbox-inline.is-disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 /* ---------- TAB 4: Raw Sensor Inspector ---------- */

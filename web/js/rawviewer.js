@@ -10,6 +10,8 @@ const rawState = {
   mode: "bayer_color",
   stretch: "auto",
   showCfaGrid: true,
+  applyWarp: false,
+  hasWarp: false,
 
   // Sensor dimensions
   sensorW: 0,
@@ -123,16 +125,45 @@ function updateZoomReadout() {
   }
 }
 
+function isRawWarpActive() {
+  return Boolean(rawState.applyWarp && rawState.hasWarp && rawState.mode !== "bayer_color");
+}
+
+function updateRawWarpControl() {
+  const cb = document.getElementById("raw-warp-toggle");
+  const lbl = document.getElementById("raw-warp-label");
+  const txt = document.getElementById("raw-warp-text");
+  if (!cb || !lbl) return;
+
+  const isBayer = rawState.mode === "bayer_color";
+  const canUse = rawState.hasWarp && !isBayer;
+  cb.disabled = !canUse;
+  cb.checked = rawState.applyWarp && rawState.hasWarp;
+  lbl.classList.toggle("is-disabled", !canUse);
+  if (!rawState.hasWarp) {
+    lbl.title = "This DNG does not contain an embedded geometric warp opcode";
+    if (txt) txt.textContent = "Lens Warp (none)";
+  } else if (isBayer) {
+    lbl.title = "Geometric lens warp cannot be applied to the raw Bayer Mosaic view; switch to Raw Gray or R/G1/G2/B";
+    if (txt) txt.textContent = "Lens Warp (non-Bayer)";
+  } else {
+    lbl.title = "Apply embedded DNG geometric lens warp opcode to the displayed channel";
+    if (txt) txt.textContent = "Apply Lens Warp";
+  }
+}
+
 function refreshRawMinimapImage() {
   const img = document.getElementById("raw-minimap-img");
   if (!img || !rawState.fileId) return;
-  const key = `${rawState.fileId}::${rawState.mode}::${rawState.stretch}`;
+  const warpFlag = isRawWarpActive() ? 1 : 0;
+  const key = `${rawState.fileId}::${rawState.mode}::${rawState.stretch}::${warpFlag}`;
   if (rawState.minimapKey === key) return;
   rawState.minimapKey = key;
   img.src =
     `/api/dng/raw/view?file=${encodeURIComponent(rawState.fileId)}` +
     `&mode=${encodeURIComponent(rawState.mode)}` +
     `&stretch=${encodeURIComponent(rawState.stretch)}` +
+    `&apply_warp=${warpFlag}` +
     `&out_w=320`;
 }
 
@@ -207,8 +238,8 @@ function drawCanvas() {
     ctx.drawImage(rawState.img, dx, dy, dw, dh);
   }
 
-  // Automatic CFA Grid Overlay when zoomed >= 8x
-  if (rawState.showCfaGrid && rawState.zoom >= 8 && rawState.sensorW > 0) {
+  // Automatic CFA Grid Overlay when zoomed >= 8x (disabled when geometric warp is active)
+  if (rawState.showCfaGrid && rawState.zoom >= 8 && rawState.sensorW > 0 && !isRawWarpActive()) {
     const x0 = Math.max(0, Math.floor(rawState.viewX));
     const y0 = Math.max(0, Math.floor(rawState.viewY));
     const x1 = Math.min(rawState.sensorW, Math.ceil(rawState.viewX + w / rawState.zoom));
@@ -296,11 +327,13 @@ async function fetchViewportImage() {
   badge.classList.remove("hidden");
 
   try {
+    const warpFlag = isRawWarpActive() ? 1 : 0;
     const url =
       `/api/dng/raw/view?file=${encodeURIComponent(rawState.fileId)}` +
       `&mode=${encodeURIComponent(rawState.mode)}` +
       `&x=${alignedX}&y=${alignedY}&w=${alignedW}&h=${alignedH}` +
-      `&out_w=${outW}&stretch=${encodeURIComponent(rawState.stretch)}`;
+      `&out_w=${outW}&stretch=${encodeURIComponent(rawState.stretch)}` +
+      `&apply_warp=${warpFlag}`;
 
     const res = await fetch(url);
     if (!res.ok) {
@@ -347,8 +380,10 @@ async function probeAt(sx, sy) {
   rawState.lastProbeTs = now;
 
   try {
+    const warpFlag = isRawWarpActive() ? 1 : 0;
     const data = await apiGet(
-      `/api/dng/raw/probe?file=${encodeURIComponent(rawState.fileId)}&x=${sx}&y=${sy}`
+      `/api/dng/raw/probe?file=${encodeURIComponent(rawState.fileId)}&x=${sx}&y=${sy}` +
+      `&mode=${encodeURIComponent(rawState.mode)}&apply_warp=${warpFlag}`
     );
     renderProbePanel(data);
   } catch {
@@ -447,6 +482,7 @@ export function initRawViewer() {
       document.querySelectorAll("#raw-mode-control .seg-btn").forEach((b) => b.classList.remove("active"));
       btn.classList.add("active");
       rawState.mode = btn.dataset.mode;
+      updateRawWarpControl();
       refreshRawMinimapImage();
       fetchViewportImage();
     });
@@ -478,6 +514,21 @@ export function initRawViewer() {
     rawState.showCfaGrid = e.target.checked;
     drawCanvas();
   });
+
+  // Lens warp checkbox (non-Bayer modes only)
+  const rawWarpToggle = document.getElementById("raw-warp-toggle");
+  if (rawWarpToggle) {
+    rawWarpToggle.addEventListener("change", (e) => {
+      rawState.applyWarp = e.target.checked;
+      updateRawWarpControl();
+      refreshRawMinimapImage();
+      fetchViewportImage();
+      if (rawState.hoverSensorX >= 0 && rawState.hoverSensorY >= 0) {
+        rawState.lastProbeTs = 0;
+        probeAt(rawState.hoverSensorX, rawState.hoverSensorY);
+      }
+    });
+  }
 
   // Mouse wheel zoom
   canvas.addEventListener(
@@ -636,6 +687,11 @@ export async function loadRawTab(fileId, fileCache) {
   rawState.stats = fileCache.rawStats;
   rawState.sensorW = rawState.stats.width;
   rawState.sensorH = rawState.stats.height;
+  rawState.hasWarp = Boolean(rawState.stats.has_warp_opcode);
+  if (!rawState.hasWarp) {
+    rawState.applyWarp = false;
+  }
+  updateRawWarpControl();
 
   renderStatsTableAndSummary(rawState.stats);
   redrawHistogram();

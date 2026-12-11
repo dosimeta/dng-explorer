@@ -338,6 +338,11 @@
                 <input id="raw-cfa-grid-toggle" type="checkbox" checked />
                 <span>CFA Grid (≥8×)</span>
               </label>
+
+              <label class="checkbox-inline is-disabled" id="raw-warp-label" title="Apply embedded DNG geometric warp opcode (disabled in Bayer Mosaic view)">
+                <input id="raw-warp-toggle" type="checkbox" disabled />
+                <span id="raw-warp-text">Apply Lens Warp</span>
+              </label>
             </div>
 
             <div class="raw-viewport-wrap" id="raw-viewport-wrap">
@@ -534,6 +539,11 @@
               <label class="checkbox-inline">
                 <input id="pipe-apply-crop" type="checkbox" checked />
                 <span>Apply DefaultCrop</span>
+              </label>
+
+              <label class="checkbox-inline is-disabled" id="pipe-apply-warp-label" title="Apply embedded DNG geometric warp opcode (WarpRectilinear / WarpFisheye) after demosaicing">
+                <input id="pipe-apply-warp" type="checkbox" disabled />
+                <span id="pipe-apply-warp-text">Apply DNG Lens Warp</span>
               </label>
 
               <div class="form-field">

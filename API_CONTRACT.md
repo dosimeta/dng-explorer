@@ -293,15 +293,16 @@ Response `200 OK`:
 }
 ```
 
-### `GET /api/dng/raw/view?file=...&mode=bayer_color&x=0&y=0&w=0&h=0&out_w=1024&stretch=auto`
+### `GET /api/dng/raw/view?file=...&mode=bayer_color&x=0&y=0&w=0&h=0&out_w=1024&stretch=auto&apply_warp=0`
 Response `200 OK`:
 - Binary `image/png` with custom response headers:
   - `X-Image-Width`: rendered pixel width
   - `X-Image-Height`: rendered pixel height
   - `X-Sensor-Width`: full raw width
   - `X-Sensor-Height`: full raw height
+- Optional `apply_warp=1` applies embedded DNG geometric warp opcodes (`WarpRectilinear` / `WarpFisheye`) for non-Bayer modes (`raw_gray`, `channel_r`, `channel_g1`, `channel_g2`, `channel_b`); ignored for `bayer_color`.
 
-### `GET /api/dng/raw/probe?file=...&x=100&y=100`
+### `GET /api/dng/raw/probe?file=...&x=100&y=100&mode=bayer_color&apply_warp=0`
 Response `200 OK`:
 ```json
 {
@@ -332,9 +333,11 @@ Request JSON:
   "color_space": "srgb",
   "tone_curve": "srgb",
   "apply_crop": true,
+  "apply_warp": false,
   "preview_max_dim": 1400
 }
 ```
+Note: `apply_warp: true` applies embedded DNG geometric warp opcodes (`WarpRectilinear` / `WarpFisheye`) post-demosaic (stages `demosaic`, `color_matrix`, `final`, and `libraw` comparison); ignored for raw Bayer stages (`raw_norm`, `white_balance`).
 Response `200 OK` (JSON with base64 PNG + metadata & timings):
 ```json
 {
@@ -375,7 +378,8 @@ Request JSON:
   "apply_baseline_exposure": true,
   "color_space": "srgb",
   "tone_curve": "srgb",
-  "apply_crop": true
+  "apply_crop": true,
+  "apply_warp": false
 }
 ```
 If `out_path` is empty, server writes to `<root_dir>/exports/<basename>_<engine>_<demosaic>.<ext>`.

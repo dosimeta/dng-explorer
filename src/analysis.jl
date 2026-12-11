@@ -248,15 +248,36 @@ function analyze_raw(raw::RawSensorData, calib::ColorCalibration; bins::Int=256)
 end
 
 """
-    probe_pixel(raw::RawSensorData, calib::ColorCalibration, x::Integer, y::Integer) -> PixelProbe
+    probe_pixel(raw::RawSensorData, calib::ColorCalibration, x::Integer, y::Integer;
+                mode::Symbol=:bayer_color, apply_warp::Bool=false) -> PixelProbe
 
 Probes the exact raw sensor DN, CFA channel label (`R`, `G1`, `G2`, `B`), phase black level,
 black-subtracted and normalized values, plus the 5x5 sensor neighborhood around 0-based `(x, y)`.
+When `apply_warp=true` and `mode !== :bayer_color`, `(x, y)` is mapped through the DNG warp
+opcode back to the underlying raw sensor photosite.
 """
-function probe_pixel(raw::RawSensorData, calib::ColorCalibration, x::Integer, y::Integer)::PixelProbe
+function probe_pixel(
+    raw::RawSensorData,
+    calib::ColorCalibration,
+    x::Integer,
+    y::Integer;
+    mode::Symbol=:bayer_color,
+    apply_warp::Bool=false,
+)::PixelProbe
     h, w = size(raw.raw)
-    cx = clamp(Int(x), 0, w - 1)
-    cy = clamp(Int(y), 0, h - 1)
+    px = Int(x)
+    py = Int(y)
+    if apply_warp && mode !== :bayer_color
+        warps = _extract_warp_opcodes(calib.opcodes)
+        if !isempty(warps)
+            ch = mode === :channel_r ? 1 : (mode === :channel_b ? 3 : 2)
+            xs, ys = _eval_warp_chain(warps, ch, Float64(px) + 0.5, Float64(py) + 0.5, Float64(w), Float64(h))
+            px = floor(Int, xs)
+            py = floor(Int, ys)
+        end
+    end
+    cx = clamp(px, 0, w - 1)
+    cy = clamp(py, 0, h - 1)
 
     labels = _cfa_phase_label_matrix(raw.cfa_pattern)
     rp = (cy & 1) + 1
@@ -517,15 +538,133 @@ function _render_channel_view!(
     return out
 end
 
+function _render_gray_warped!(
+    out::Array{UInt8, 3},
+    raw_mat::Matrix{UInt16},
+    bl22::NTuple{4, Float32},
+    inv_span22::NTuple{4, Float32},
+    warps::Vector{_WarpOpcode},
+    vx::Int, vy::Int,
+    scale_x::Float64, scale_y::Float64,
+    stretch::Symbol, auto_lo::Float32, auto_inv_span::Float32,
+)
+    sensor_h, sensor_w = size(raw_mat)
+    out_h, out_w_actual, _ = size(out)
+    sw_f = Float64(sensor_w)
+    sh_f = Float64(sensor_h)
+    nb_x = sensor_w ÷ 2
+    nb_y = sensor_h ÷ 2
+    max_bx = Float64(max(1, nb_x))
+    max_by = Float64(max(1, nb_y))
+
+    @inline function _block_gray(by::Int, bx::Int)::Float32
+        r0 = (by - 1) << 1
+        c0 = (bx - 1) << 1
+        @inbounds begin
+            t00 = (Float32(raw_mat[r0 + 1, c0 + 1]) - bl22[1]) * inv_span22[1]
+            t01 = (Float32(raw_mat[r0 + 1, c0 + 2]) - bl22[2]) * inv_span22[2]
+            t10 = (Float32(raw_mat[r0 + 2, c0 + 1]) - bl22[3]) * inv_span22[3]
+            t11 = (Float32(raw_mat[r0 + 2, c0 + 2]) - bl22[4]) * inv_span22[4]
+        end
+        return 0.25f0 * (t00 + t01 + t10 + t11)
+    end
+
+    Threads.@threads for ox in 1:out_w_actual
+        xd = Float64(vx) + (Float64(ox) - 0.5) * scale_x
+        @inbounds for oy in 1:out_h
+            yd = Float64(vy) + (Float64(oy) - 0.5) * scale_y
+            xs, ys = _eval_warp_chain(warps, 2, xd, yd, sw_f, sh_f)
+            if xs < 0.0 || xs > sw_f || ys < 0.0 || ys > sh_f || nb_x < 1 || nb_y < 1
+                out[oy, ox, 1] = 0x00; out[oy, ox, 2] = 0x00; out[oy, ox, 3] = 0x00
+            else
+                fx = clamp(0.5 * xs + 0.5, 1.0, max_bx)
+                fy = clamp(0.5 * ys + 0.5, 1.0, max_by)
+                x0 = floor(Int, fx); y0 = floor(Int, fy)
+                x1 = min(x0 + 1, nb_x); y1 = min(y0 + 1, nb_y)
+                tx = Float32(fx - x0); ty = Float32(fy - y0)
+                v00 = _block_gray(y0, x0); v10 = _block_gray(y0, x1)
+                v01 = _block_gray(y1, x0); v11 = _block_gray(y1, x1)
+                t = (v00 + tx * (v10 - v00)) * (1.0f0 - ty) + (v01 + tx * (v11 - v01)) * ty
+                u = _apply_view_stretch(t, stretch, auto_lo, auto_inv_span)
+                out[oy, ox, 1] = u; out[oy, ox, 2] = u; out[oy, ox, 3] = u
+            end
+        end
+    end
+    return out
+end
+
+function _render_channel_warped!(
+    out::Array{UInt8, 3},
+    raw_mat::Matrix{UInt16},
+    pat::NTuple{4, UInt8},
+    bl22::NTuple{4, Float32},
+    inv_span22::NTuple{4, Float32},
+    warps::Vector{_WarpOpcode},
+    mode::Symbol,
+    vx::Int, vy::Int,
+    scale_x::Float64, scale_y::Float64,
+    stretch::Symbol, auto_lo::Float32, auto_inv_span::Float32,
+)
+    sensor_h, sensor_w = size(raw_mat)
+    out_h, out_w_actual, _ = size(out)
+    _, ch_to_phase, _ = _cfa_phase_maps(pat)
+    ch_idx = mode === :channel_r ? 1 : (mode === :channel_g1 ? 2 : (mode === :channel_g2 ? 3 : 4))
+    warp_plane = mode === :channel_r ? 1 : (mode === :channel_b ? 3 : 2)
+    rp, cp = ch_to_phase[ch_idx]
+    r_off = rp - 1
+    c_off = cp - 1
+    ch_pidx = (r_off << 1) + c_off + 1
+    bl_ch = bl22[ch_pidx]
+    inv_span_ch = inv_span22[ch_pidx]
+    nx = (sensor_w - 1 - c_off) ÷ 2 + 1
+    ny = (sensor_h - 1 - r_off) ÷ 2 + 1
+    max_fx = Float64(max(1, nx))
+    max_fy = Float64(max(1, ny))
+    sw_f = Float64(sensor_w)
+    sh_f = Float64(sensor_h)
+
+    Threads.@threads for ox in 1:out_w_actual
+        xd = Float64(vx) + (Float64(ox) - 0.5) * scale_x
+        @inbounds for oy in 1:out_h
+            yd = Float64(vy) + (Float64(oy) - 0.5) * scale_y
+            xs, ys = _eval_warp_chain(warps, warp_plane, xd, yd, sw_f, sh_f)
+            if xs < 0.0 || xs > sw_f || ys < 0.0 || ys > sh_f || nx < 1 || ny < 1
+                out[oy, ox, 1] = 0x00; out[oy, ox, 2] = 0x00; out[oy, ox, 3] = 0x00
+            else
+                # Channel photosite (k_1based) sits at sensor coordinate c_off + 2*(k-1) + 0.5
+                fx = clamp(0.5 * (xs - Float64(c_off) - 0.5) + 1.0, 1.0, max_fx)
+                fy = clamp(0.5 * (ys - Float64(r_off) - 0.5) + 1.0, 1.0, max_fy)
+                x0 = floor(Int, fx); y0 = floor(Int, fy)
+                x1 = min(x0 + 1, nx); y1 = min(y0 + 1, ny)
+                tx = Float32(fx - x0); ty = Float32(fy - y0)
+                c0 = c_off + 2 * (x0 - 1) + 1
+                c1 = c_off + 2 * (x1 - 1) + 1
+                r0 = r_off + 2 * (y0 - 1) + 1
+                r1 = r_off + 2 * (y1 - 1) + 1
+                v00 = (Float32(raw_mat[r0, c0]) - bl_ch) * inv_span_ch
+                v10 = (Float32(raw_mat[r0, c1]) - bl_ch) * inv_span_ch
+                v01 = (Float32(raw_mat[r1, c0]) - bl_ch) * inv_span_ch
+                v11 = (Float32(raw_mat[r1, c1]) - bl_ch) * inv_span_ch
+                t = (v00 + tx * (v10 - v00)) * (1.0f0 - ty) + (v01 + tx * (v11 - v01)) * ty
+                u = _apply_view_stretch(t, stretch, auto_lo, auto_inv_span)
+                out[oy, ox, 1] = u; out[oy, ox, 2] = u; out[oy, ox, 3] = u
+            end
+        end
+    end
+    return out
+end
+
 """
     render_raw_view(raw::RawSensorData, calib::ColorCalibration;
                     mode::Symbol=:bayer_color, x::Int=0, y::Int=0, w::Int=0, h::Int=0,
-                    out_w::Int=1024, stretch::Symbol=:auto) -> Array{UInt8, 3}
+                    out_w::Int=1024, stretch::Symbol=:auto, apply_warp::Bool=false) -> Array{UInt8, 3}
 
 Fast multithreaded raw sensor viewport renderer supporting `:bayer_color`, `:raw_gray`,
 `:channel_r`, `:channel_g1`, `:channel_g2`, `:channel_b` and `:auto`, `:linear`, `:gamma`
 stretch modes. Uses exact nearest-neighbor pixel replication when zoomed in (`w <= out_w`)
-so individual Bayer photosites remain razor sharp.
+so individual Bayer photosites remain razor sharp. When `apply_warp=true` and the DNG
+contains a geometric warp opcode, applies the transform to all non-Bayer views (`:raw_gray`
+and single-channel `:channel_*`); `:bayer_color` is never warped.
 """
 function render_raw_view(
     raw::RawSensorData,
@@ -537,6 +676,7 @@ function render_raw_view(
     h::Int=0,
     out_w::Int=1024,
     stretch::Symbol=:auto,
+    apply_warp::Bool=false,
 )::Array{UInt8, 3}
     mode in (:bayer_color, :raw_gray, :channel_r, :channel_g1, :channel_g2, :channel_b) ||
         throw(ArgumentError("Unsupported render_raw_view mode: $(mode)"))
@@ -576,6 +716,7 @@ function render_raw_view(
     scale_x = Float64(vw) / Float64(out_w_actual)
     scale_y = Float64(vh) / Float64(out_h)
     zoomed_in = (vw <= out_w_actual)
+    warps = (apply_warp && mode !== :bayer_color) ? _extract_warp_opcodes(calib.opcodes) : _WarpOpcode[]
 
     if mode === :bayer_color
         if zoomed_in
@@ -584,13 +725,19 @@ function render_raw_view(
             _render_bayer_overview!(out, raw.raw, raw.cfa_pattern, bl22, inv_span22, vx, vy, scale_x, scale_y, stretch, auto_lo, auto_inv_span)
         end
     elseif mode === :raw_gray
-        if zoomed_in
+        if !isempty(warps)
+            _render_gray_warped!(out, raw.raw, bl22, inv_span22, warps, vx, vy, scale_x, scale_y, stretch, auto_lo, auto_inv_span)
+        elseif zoomed_in
             _render_gray_zoomed!(out, raw.raw, bl22, inv_span22, vx, vy, scale_x, scale_y, stretch, auto_lo, auto_inv_span)
         else
             _render_gray_overview!(out, raw.raw, bl22, inv_span22, vx, vy, scale_x, scale_y, stretch, auto_lo, auto_inv_span)
         end
     else
-        _render_channel_view!(out, raw.raw, raw.cfa_pattern, bl22, inv_span22, mode, vx, vy, scale_x, scale_y, stretch, auto_lo, auto_inv_span)
+        if !isempty(warps)
+            _render_channel_warped!(out, raw.raw, raw.cfa_pattern, bl22, inv_span22, warps, mode, vx, vy, scale_x, scale_y, stretch, auto_lo, auto_inv_span)
+        else
+            _render_channel_view!(out, raw.raw, raw.cfa_pattern, bl22, inv_span22, mode, vx, vy, scale_x, scale_y, stretch, auto_lo, auto_inv_span)
+        end
     end
 
     return out

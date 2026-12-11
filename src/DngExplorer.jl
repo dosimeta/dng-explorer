@@ -24,6 +24,7 @@ include("tags.jl")
 include("parser.jl")
 include("previews.jl")
 include("calibration.jl")
+include("warp.jl")
 
 # LibRaw_jll raw decoder, sensor analysis, noise analysis, and pure-Julia conversion pipeline
 include("raw_decoder.jl")
@@ -42,7 +43,7 @@ export ByteSpan, TagEntry, IfdNode, DngDocument,
 
 # Public functions
 export parse_dng, read_hex_slice, find_ifd, get_tag,
-       extract_previews, extract_calibration,
+       extract_previews, extract_calibration, has_warp_opcode,
        decode_raw, clear_raw_cache!, render_libraw_reference,
        analyze_raw, probe_pixel, render_raw_view,
        analyze_noise, analyze_noise_patch, render_noise_map,

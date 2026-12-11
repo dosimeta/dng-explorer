@@ -232,6 +232,7 @@ Base.@kwdef struct PipelineParams
     color_space::Symbol = :srgb
     tone_curve::Symbol = :srgb
     apply_crop::Bool = true
+    apply_warp::Bool = false
     preview_max_dim::Int = 0
     crop_rect::Union{NTuple{4, Int}, Nothing} = nothing
 end

@@ -22,6 +22,7 @@ const pipeState = {
   exposureEv: 0.0,
   applyBaselineExposure: true,
   applyCrop: true,
+  applyWarp: false,
   colorSpace: "srgb",
   toneCurve: "srgb",
   previewMaxDim: 1400,
@@ -474,6 +475,7 @@ function buildRenderPayload(overrides = {}) {
     color_space: pipeState.colorSpace,
     tone_curve: pipeState.toneCurve,
     apply_crop: pipeState.applyCrop,
+    apply_warp: Boolean(pipeState.applyWarp && pipeState.calib?.has_warp_opcode),
     preview_max_dim: pipeState.zoom > 0 ? 0 : pipeState.previewMaxDim,
     ...overrides,
   };
@@ -506,6 +508,7 @@ async function fetchSecondaryDataUrl(roi) {
       wb_mode: pipeState.wbMode,
       color_space: pipeState.colorSpace,
       apply_crop: pipeState.applyCrop,
+      apply_warp: Boolean(pipeState.applyWarp && pipeState.calib?.has_warp_opcode),
       preview_max_dim: roi ? 0 : pipeState.previewMaxDim,
       ...(roi ? { roi } : {}),
     };
@@ -700,6 +703,27 @@ function syncControlsFromState() {
   document.getElementById("pipe-ev-val").textContent = `${pipeState.exposureEv >= 0 ? "+" : ""}${Number(pipeState.exposureEv).toFixed(2)} EV`;
   document.getElementById("pipe-baseline-ev").checked = pipeState.applyBaselineExposure;
   document.getElementById("pipe-apply-crop").checked = pipeState.applyCrop;
+  const warpCb = document.getElementById("pipe-apply-warp");
+  const warpLbl = document.getElementById("pipe-apply-warp-label");
+  const warpTxt = document.getElementById("pipe-apply-warp-text");
+  if (warpCb && warpLbl) {
+    const hasWarp = Boolean(pipeState.calib?.has_warp_opcode);
+    const isBayerStage = pipeState.stage === "raw_norm" || pipeState.stage === "white_balance";
+    const canWarp = hasWarp && !isBayerStage;
+    warpCb.disabled = !canWarp;
+    warpCb.checked = Boolean(pipeState.applyWarp && hasWarp);
+    warpLbl.classList.toggle("is-disabled", !canWarp);
+    if (!hasWarp) {
+      warpLbl.title = "This DNG does not contain an embedded geometric warp opcode";
+      if (warpTxt) warpTxt.textContent = "Apply DNG Lens Warp (none in file)";
+    } else if (isBayerStage) {
+      warpLbl.title = "Lens warp is applied post-demosaic (Stages 3–5), not to raw Bayer mosaic stages";
+      if (warpTxt) warpTxt.textContent = "Apply DNG Lens Warp (post-demosaic)";
+    } else {
+      warpLbl.title = "Apply embedded DNG geometric warp opcode (WarpRectilinear / WarpFisheye) after demosaicing";
+      if (warpTxt) warpTxt.textContent = "Apply DNG Lens Warp";
+    }
+  }
   document.getElementById("pipe-colorspace").value = pipeState.colorSpace;
   document.getElementById("pipe-tone").value = pipeState.toneCurve;
   document.getElementById("pipe-preview-dim").value = String(pipeState.previewMaxDim);
@@ -1091,6 +1115,14 @@ export function initPipelineTab({ getCurrentFile }) {
     renderPipeline();
   });
 
+  const pipeWarpCb = document.getElementById("pipe-apply-warp");
+  if (pipeWarpCb) {
+    pipeWarpCb.addEventListener("change", (e) => {
+      pipeState.applyWarp = e.target.checked;
+      renderPipeline();
+    });
+  }
+
   document.getElementById("pipe-colorspace").addEventListener("change", (e) => {
     pipeState.colorSpace = e.target.value;
     renderPipeline();
@@ -1125,6 +1157,7 @@ export function initPipelineTab({ getCurrentFile }) {
     pipeState.exposureEv = 0.0;
     pipeState.applyBaselineExposure = true;
     pipeState.applyCrop = true;
+    pipeState.applyWarp = false;
     pipeState.colorSpace = "srgb";
     pipeState.toneCurve = "srgb";
     pipeState.zoom = 0;
@@ -1189,6 +1222,9 @@ export async function loadPipelineTab(fileId, calib, previews) {
       1.0,
       Math.max(0.4, Math.min(3.5, Number(gains[2]) || 1.0)),
     ];
+    if (!calib?.has_warp_opcode) {
+      pipeState.applyWarp = false;
+    }
     syncControlsFromState();
   }
 

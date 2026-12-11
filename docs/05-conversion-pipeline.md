@@ -29,7 +29,7 @@ Everything on this tab is re-rendered by the Julia server on demand. The preview
 | Area | What it holds |
 |---|---|
 | **Stepper** (top card) | Five buttons: `1 Raw Norm` → `2 White Balance` → `3 Demosaic` → `4 Color Matrix` → `5 Final`. The active stage is highlighted. `5 Final` is selected when the tab first opens. |
-| **Pipeline Parameters** (left sidebar) | `Demosaic Algorithm`, `White Balance` (+ `Red Gain` / `Blue Gain` sliders in custom mode), `Exposure Compensation`, `Apply DNG BaselineExposure`, `Apply DefaultCrop`, `Output Color Space`, `Tone Curve / OETF`, `Interactive Preview Size`, `Compare Against`, and the `Export Full-Resolution Image…` button. A `Reset` button sits in the header. |
+| **Pipeline Parameters** (left sidebar) | `Demosaic Algorithm`, `White Balance` (+ `Red Gain` / `Blue Gain` sliders in custom mode), `Exposure Compensation`, `Apply DNG BaselineExposure`, `Apply DefaultCrop`, `Apply DNG Lens Warp`, `Output Color Space`, `Tone Curve / OETF`, `Interactive Preview Size`, `Compare Against`, and the `Export Full-Resolution Image…` button. A `Reset` button sits in the header. |
 | **Pipeline Output** (main card) | Header shows the rendered size badge (e.g. `1400 × 933 (full: 6000 × 4000)`) and a `Julia Pipeline: … ms` pill. Below it are the `Zoom` toolbar, the `Compare` toolbar (only visible while a comparison is active), the image stage, a HUD line, and the per-stage timing bar. |
 | **Output RGB Histogram** | 256-bin R/G/B histogram of the rendered output, with a `Linear` / `Log` switch. |
 
@@ -56,7 +56,7 @@ flowchart LR
 |---|:-:|:-:|:-:|:-:|:-:|
 | Apply DefaultCrop, Interactive Preview Size | ✔ | ✔ | ✔ | ✔ | ✔ |
 | White Balance mode / gains | | ✔ | ✔ | ✔ | ✔ |
-| Demosaic Algorithm | | | ✔ | ✔ | ✔ |
+| Demosaic Algorithm, Apply DNG Lens Warp | | | ✔ | ✔ | ✔ |
 | Output Color Space | | | | ✔ | ✔ |
 | Exposure EV, BaselineExposure, Tone Curve | | | | | ✔ |
 
@@ -202,7 +202,7 @@ Always evaluate demosaicers at **200% or 400%**. At **Fit** the preview is built
 
 ## Parameters guide
 
-All parameters are in the **Pipeline Parameters** sidebar. `Reset` returns the stage to `5 Final`, Demosaic to `Malvar-He-Cutler 5×5`, white balance to `As Shot`, custom gains to the file's as-shot R/B values, exposure to `+0.00 EV`, both checkboxes on, `sRGB` color space and `sRGB` tone curve, and zoom to Fit. It does **not** change `Interactive Preview Size` or `Compare Against`.
+All parameters are in the **Pipeline Parameters** sidebar. `Reset` returns the stage to `5 Final`, Demosaic to `Malvar-He-Cutler 5×5`, white balance to `As Shot`, custom gains to the file's as-shot R/B values, exposure to `+0.00 EV`, `BaselineExposure` and `DefaultCrop` on, `Apply DNG Lens Warp` off, `sRGB` color space and `sRGB` tone curve, and zoom to Fit. It does **not** change `Interactive Preview Size` or `Compare Against`.
 
 ### Demosaic Algorithm
 `Malvar-He-Cutler 5×5 (Fast Sharp)` (default), `RCD Ratio-Corrected (Capture One Style)`, `Hamilton–Adams + Median (Adobe ACR Style)`, `Bilinear 3×3 (Educational)`, `Half-Res 2×2 (Ultra-Fast)`. See the [algorithm section](#demosaicing-algorithms-explained-and-compared).
@@ -224,6 +224,13 @@ Checked by default. Adds the DNG tag's `BaselineExposure` (the manufacturer's re
 
 ### Apply DefaultCrop
 Checked by default. Crops the output to the DNG's `DefaultCropOrigin` / `DefaultCropSize`, which removes the non-image border and lens-correction margins. Uncheck it to see the full active sensor area, including the border pixels. The crop is applied at stage 1, so all stages show the same framing, and it is rounded to an even coordinate to keep the Bayer phase. If the file has no DefaultCrop, nothing changes.
+
+### Apply DNG Lens Warp
+Unchecked by default. Applies any embedded DNG geometric warp opcode (`WarpRectilinear` or `WarpFisheye`, per DNG Spec Chapter 7) **post-demosaic in linear camera RGB** (immediately after Stage 3, matching `OpcodeList3`):
+
+- **Active on Stages 3–5** (`Demosaic`, `Color Matrix`, `Final`), in both **Fit** mode and native **1:1 / 200% / 400% ROI** zoom (the server automatically inverse-maps the zoomed tile's bounding box back to the required raw sensor patch before demosaicing), as well as in **Full-Resolution Export**.
+- **Disabled on Bayer Stages 1–2** (`Raw Norm`, `White Balance`) because raw Bayer mosaics cannot be geometrically warped without destroying the CFA, and disabled on DNGs that have no warp opcode.
+- **Comparison behavior:** When enabled, the warp is applied to both Pure-Julia comparison algorithms and **LibRaw Reference** (which does not apply DNG warp opcodes natively), while **Embedded Camera JPEG** is left untouched because the camera already baked the correction into its JPEG. Turning this on for files like the Leica Q3 brings Pure-Julia and LibRaw into pixel-level geometric alignment with the embedded camera JPEG (inspect the warp vector field and lateral CA in [Tab 3](03-previews-and-calibration.md#warp-vector-field--chromatic-δ-rb-visualization)).
 
 ### Output Color Space
 | Option | Matrix | Notes |
@@ -389,8 +396,8 @@ Click **Run Full-Res Export**. While it runs the button reads `Exporting full re
 ### What is exported
 
 - The export **always renders stage 5 (Final) at full resolution**: `Interactive Preview Size`, zoom and ROI do not matter, and the **stage you have selected in the stepper is ignored**.
-- With **Pure-Julia Pipeline**, every sidebar parameter is honored: demosaic, white balance (including custom gains), EV, BaselineExposure, DefaultCrop, color space and tone curve. A 16-bit export keeps much more tonal precision than the 8-bit preview, which makes it suitable for archival grading.
-- With **LibRaw Reference**, only the **white balance on/off** (`None` turns off camera WB, any other mode uses the camera's multipliers), **Camera Raw vs. sRGB output** and **bit depth** have an effect. LibRaw ignores your demosaic choice, EV, BaselineExposure, tone curve and custom gains, and uses its own output geometry. The default file name still contains the sidebar's demosaic name, but that is cosmetic. `Display P3` is treated as sRGB by LibRaw.
+- With **Pure-Julia Pipeline**, every sidebar parameter is honored: demosaic, white balance (including custom gains), EV, BaselineExposure, DefaultCrop, DNG Lens Warp, color space and tone curve. A 16-bit export keeps much more tonal precision than the 8-bit preview, which makes it suitable for archival grading.
+- With **LibRaw Reference**, only the **white balance on/off** (`None` turns off camera WB, any other mode uses the camera's multipliers), **Camera Raw vs. sRGB output**, **DNG Lens Warp**, and **bit depth** have an effect. LibRaw ignores your demosaic choice, EV, BaselineExposure, tone curve and custom gains, and uses its own output geometry. The default file name still contains the sidebar's demosaic name, but that is cosmetic. `Display P3` is treated as sRGB by LibRaw.
 - **No ICC profile is embedded** in any exported file. Remember which color space you chose (`sRGB`, `Display P3`, `Camera Raw`) and tag the file in your editor.
 - Full-resolution renders of large sensors can take seconds and use plenty of memory. Launch the server with `julia -t auto` to use all cores.
 

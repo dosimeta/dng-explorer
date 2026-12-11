@@ -1,6 +1,6 @@
 // Tab 3: Embedded Previews Gallery, 3x3 Color Matrices, WB Bars, SVG ProfileToneCurve & Opcodes
 
-import { escapeHtml, formatBytes, formatHex } from "./utils.js";
+import { apiPost, escapeHtml, formatBytes, formatHex } from "./utils.js";
 
 export function initCalibrationTab() {
   // Stateless render driven by app.js
@@ -221,7 +221,329 @@ function renderMatrices(c) {
     : `<div class="loading-inline">No color calibration matrices available.</div>`;
 }
 
-function renderOpcodes(c) {
+function isWarpOpcode(op) {
+  return (
+    op &&
+    (Number(op.id) === 1 || Number(op.id) === 2) &&
+    op.params &&
+    Array.isArray(op.params.planes) &&
+    op.params.planes.length > 0 &&
+    Array.isArray(op.params.center) &&
+    op.params.center.length >= 2
+  );
+}
+
+function evalWarpOpcodePoint(op, planeIdx, xd, yd, sw, sh) {
+  const planes = op.params.planes;
+  const pl = planes[Math.min(Math.max(0, planeIdx), planes.length - 1)] || planes[0];
+  const center = op.params.center;
+  const cx = Number(center[0]) * sw;
+  const cy = Number(center[1]) * sh;
+  const mx = Math.max(cx, sw - cx);
+  const my = Math.max(cy, sh - cy);
+  const m = Math.hypot(mx, my);
+  if (m <= 0) return [xd, yd];
+
+  const dx = (xd - cx) / m;
+  const dy = (yd - cy) / m;
+  const kr = pl.kr || [1, 0, 0, 0];
+  const kr0 = Number(kr[0] ?? 1);
+  const kr1 = Number(kr[1] ?? 0);
+  const kr2 = Number(kr[2] ?? 0);
+  const kr3 = Number(kr[3] ?? 0);
+
+  if (Number(op.id) === 1) {
+    // WarpRectilinear (DNG Spec Ch. 7)
+    const kt = pl.kt || [0, 0];
+    const kt0 = Number(kt[0] ?? 0);
+    const kt1 = Number(kt[1] ?? 0);
+    const r2 = dx * dx + dy * dy;
+    const f = kr0 + r2 * (kr1 + r2 * (kr2 + r2 * kr3));
+    const twoDxDy = 2 * dx * dy;
+    const dxT = kt0 * twoDxDy + kt1 * (r2 + 2 * dx * dx);
+    const dyT = kt1 * twoDxDy + kt0 * (r2 + 2 * dy * dy);
+    return [cx + m * (f * dx + dxT), cy + m * (f * dy + dyT)];
+  } else {
+    // WarpFisheye (DNG Spec Ch. 7)
+    const r = Math.hypot(dx, dy);
+    if (r <= 1e-12) return [cx, cy];
+    const t = Math.atan(r);
+    const t2 = t * t;
+    const rSrc = t * (kr0 + t2 * (kr1 + t2 * (kr2 + t2 * kr3)));
+    const s = rSrc / r;
+    return [cx + m * s * dx, cy + m * s * dy];
+  }
+}
+
+const warpBgCache = new Map();
+
+function fwdOrientPoint(x, y, w, h, orientation) {
+  switch (orientation) {
+    case 2: return [w - x, y];
+    case 3: return [w - x, h - y];
+    case 4: return [x, h - y];
+    case 5: return [y, x];
+    case 6: return [h - y, x];
+    case 7: return [h - y, w - x];
+    case 8: return [y, w - x];
+    default: return [x, y];
+  }
+}
+
+async function fetchWarpBackdropImage(fileId, kind) {
+  const key = `${fileId}::${kind}`;
+  if (warpBgCache.has(key)) return warpBgCache.get(key);
+
+  const data = await apiPost("/api/dng/pipeline/render", {
+    file: fileId,
+    engine: "julia",
+    stage: "final",
+    demosaic: "half",
+    wb_mode: "as_shot",
+    exposure_ev: 0.0,
+    apply_baseline_exposure: true,
+    color_space: "srgb",
+    tone_curve: "srgb",
+    apply_crop: false,
+    apply_warp: kind === "target",
+    preview_max_dim: 900,
+  });
+
+  const img = await new Promise((resolve, reject) => {
+    const el = new Image();
+    el.onload = () => resolve(el);
+    el.onerror = () => reject(new Error("Failed to decode preview image"));
+    el.src = data.image_data_url;
+  });
+
+  if (warpBgCache.size > 12) warpBgCache.clear();
+  warpBgCache.set(key, img);
+  return img;
+}
+
+function drawWarpVectorField(
+  canvas,
+  op,
+  calib,
+  { planeMode = "1", scale = 1, bgMode = "black", bgImage = null } = {}
+) {
+  let sw = 3000;
+  let sh = 2000;
+  if (Array.isArray(calib.active_area) && calib.active_area.length === 4) {
+    const aw = Number(calib.active_area[3]) - Number(calib.active_area[1]);
+    const ah = Number(calib.active_area[2]) - Number(calib.active_area[0]);
+    if (aw > 0 && ah > 0) {
+      sw = aw;
+      sh = ah;
+    }
+  } else if (Array.isArray(calib.default_crop_size) && calib.default_crop_size.length === 2) {
+    const cw = Number(calib.default_crop_size[0]);
+    const ch = Number(calib.default_crop_size[1]);
+    if (cw > 0 && ch > 0) {
+      sw = cw;
+      sh = ch;
+    }
+  }
+
+  const orient = Number(calib.orientation || 1);
+  const rotated = orient >= 5 && orient <= 8;
+  const uw = rotated ? sh : sw;
+  const uh = rotated ? sw : sh;
+  const aspect = uw / uh;
+
+  const maxSide = 680;
+  const cssW = aspect >= 1 ? maxSide : Math.max(320, Math.round(maxSide * aspect));
+  const cssH = aspect >= 1 ? Math.max(300, Math.round(maxSide / aspect)) : maxSide;
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  canvas.width = Math.round(cssW * dpr);
+  canvas.height = Math.round(cssH * dpr);
+
+  const ctx = canvas.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+  // Pure black background
+  ctx.fillStyle = "#000000";
+  ctx.fillRect(0, 0, cssW, cssH);
+
+  const pad = 34;
+  const innerW = cssW - pad * 2;
+  const innerH = cssH - pad * 2;
+  const pxPerUX = innerW / uw;
+  const pxPerUY = innerH / uh;
+
+  const toCanvas = (sx, sy) => {
+    const [ux, uy] = fwdOrientPoint(sx, sy, sw, sh, orient);
+    return [pad + ux * pxPerUX, pad + uy * pxPerUY];
+  };
+
+  // Optional Source (unwarped) or Target (warped) image backdrop inside the frame
+  const hasPhoto = (bgMode === "source" || bgMode === "target") && bgImage;
+  if (hasPhoto) {
+    ctx.drawImage(bgImage, pad, pad, innerW, innerH);
+    ctx.fillStyle = "rgba(0, 0, 0, 0.28)";
+    ctx.fillRect(pad, pad, innerW, innerH);
+  }
+
+  // Solid rectangle: Target (resulting) image border
+  ctx.strokeStyle = hasPhoto ? "rgba(255, 255, 255, 0.72)" : "rgba(255, 255, 255, 0.34)";
+  ctx.lineWidth = 1.25;
+  ctx.strokeRect(pad + 0.5, pad + 0.5, innerW - 1, innerH - 1);
+
+  const isCaDiff = planeMode === "ca_rb" && op.params.planes.length >= 3;
+  const planeIdx = isCaDiff ? 1 : Math.min(Number(planeMode) || 0, op.params.planes.length - 1);
+
+  // Dashed curve: Source footprint (where target border pixels originate before warping)
+  if (!isCaDiff) {
+    const segs = 48;
+    ctx.save();
+    ctx.strokeStyle = "#38bdf8";
+    ctx.lineWidth = 1.4;
+    ctx.setLineDash([5, 4]);
+    ctx.beginPath();
+    let started = false;
+    const addEdgePt = (xd, yd) => {
+      const [xs, ys] = evalWarpOpcodePoint(op, planeIdx, xd, yd, sw, sh);
+      const [px, py] = toCanvas(xs, ys);
+      if (!started) {
+        ctx.moveTo(px, py);
+        started = true;
+      } else {
+        ctx.lineTo(px, py);
+      }
+    };
+    for (let i = 0; i <= segs; i++) addEdgePt((i / segs) * sw, 0);
+    for (let i = 1; i <= segs; i++) addEdgePt(sw, (i / segs) * sh);
+    for (let i = 1; i <= segs; i++) addEdgePt((1 - i / segs) * sw, sh);
+    for (let i = 1; i <= segs; i++) addEdgePt(0, (1 - i / segs) * sh);
+    ctx.closePath();
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // Subtle optical center crosshair
+  const cxNorm = Number(op.params.center[0] ?? 0.5);
+  const cyNorm = Number(op.params.center[1] ?? 0.5);
+  const [cxPx, cyPx] = toCanvas(cxNorm * sw, cyNorm * sh);
+  ctx.strokeStyle = hasPhoto ? "rgba(255, 255, 255, 0.55)" : "rgba(255, 255, 255, 0.32)";
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(cxPx - 8, cyPx);
+  ctx.lineTo(cxPx + 8, cyPx);
+  ctx.moveTo(cxPx, cyPx - 8);
+  ctx.lineTo(cxPx, cyPx + 8);
+  ctx.stroke();
+
+  const cols = sw >= sh ? 17 : 11;
+  const rawRows = Math.max(7, Math.round(cols * (sh / sw)));
+  const rows = rawRows % 2 === 0 ? rawRows + 1 : rawRows;
+
+  let maxSensorDisp = 0;
+  let radialSignSum = 0;
+  const vectors = [];
+
+  for (let r = 0; r < rows; r++) {
+    const vNorm = rows > 1 ? r / (rows - 1) : 0.5;
+    const yd = vNorm * sh;
+    for (let c = 0; c < cols; c++) {
+      const uNorm = cols > 1 ? c / (cols - 1) : 0.5;
+      const xd = uNorm * sw;
+
+      if (isCaDiff) {
+        const [xr, yr] = evalWarpOpcodePoint(op, 0, xd, yd, sw, sh);
+        const [xb, yb] = evalWarpOpcodePoint(op, 2, xd, yd, sw, sh);
+        const dxs = xb - xr;
+        const dys = yb - yr;
+        const mag = Math.hypot(dxs, dys);
+        if (mag > maxSensorDisp) maxSensorDisp = mag;
+        const [x0, y0] = toCanvas(xd, yd);
+        const [x1, y1] = toCanvas(xd + dxs * scale, yd + dys * scale);
+        vectors.push({ x0, y0, x1, y1 });
+      } else {
+        const [xs, ys] = evalWarpOpcodePoint(op, planeIdx, xd, yd, sw, sh);
+        const dxs = xd - xs;
+        const dys = yd - ys;
+        const mag = Math.hypot(dxs, dys);
+        if (mag > maxSensorDisp) maxSensorDisp = mag;
+        radialSignSum += dxs * (xd - cxNorm * sw) + dys * (yd - cyNorm * sh);
+        // Arrow runs source -> target (at 1x: tail is exact source (xs,ys), tip lands on target (xd,yd))
+        const [x0, y0] = toCanvas(xd - dxs * scale, yd - dys * scale);
+        const [x1, y1] = toCanvas(xd, yd);
+        vectors.push({ x0, y0, x1, y1 });
+      }
+    }
+  }
+
+  // Draw crisp white vector arrows (with subtle shadow on photos for legibility)
+  ctx.save();
+  ctx.strokeStyle = "#ffffff";
+  ctx.fillStyle = "#ffffff";
+  ctx.lineWidth = hasPhoto ? 1.55 : 1.4;
+  ctx.lineCap = "round";
+  if (hasPhoto) {
+    ctx.shadowColor = "rgba(0, 0, 0, 0.85)";
+    ctx.shadowBlur = 3;
+  }
+
+  for (const vec of vectors) {
+    const vx = vec.x1 - vec.x0;
+    const vy = vec.y1 - vec.y0;
+    const len = Math.hypot(vx, vy);
+    if (len < 1.2) {
+      ctx.beginPath();
+      ctx.arc(vec.x1, vec.y1, 1.6, 0, Math.PI * 2);
+      ctx.fill();
+      continue;
+    }
+
+    const angle = Math.atan2(vy, vx);
+    const headLen = Math.min(7.5, Math.max(3.5, len * 0.34));
+    const headAngle = 0.48;
+
+    const shaftEndX = vec.x1 - Math.cos(angle) * (headLen * 0.65);
+    const shaftEndY = vec.y1 - Math.sin(angle) * (headLen * 0.65);
+    ctx.beginPath();
+    ctx.moveTo(vec.x0, vec.y0);
+    ctx.lineTo(shaftEndX, shaftEndY);
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.moveTo(vec.x1, vec.y1);
+    ctx.lineTo(
+      vec.x1 - headLen * Math.cos(angle - headAngle),
+      vec.y1 - headLen * Math.sin(angle - headAngle)
+    );
+    ctx.lineTo(
+      vec.x1 - headLen * Math.cos(angle + headAngle),
+      vec.y1 - headLen * Math.sin(angle + headAngle)
+    );
+    ctx.closePath();
+    ctx.fill();
+  }
+  ctx.restore();
+
+  const halfDiag = Math.hypot(sw * 0.5, sh * 0.5);
+  const pctDiag = halfDiag > 0 ? (100 * maxSensorDisp) / halfDiag : 0;
+  const kindLabel = isCaDiff
+    ? "Lateral CA (R−B)"
+    : maxSensorDisp < 0.5
+      ? "Near-identity"
+      : radialSignSum >= 0
+        ? "Barrel correction (outward)"
+        : "Pincushion correction (inward)";
+
+  return {
+    maxSensorDisp,
+    pctDiag,
+    kindLabel,
+    sw,
+    sh,
+    cxNorm,
+    cyNorm,
+    isCaDiff,
+  };
+}
+
+function renderOpcodes(c, fileId, onOpenLightbox) {
   const grid = document.getElementById("calib-opcodes-grid");
   const badge = document.getElementById("opcode-total-badge");
   const opcodes = c.opcodes || {};
@@ -231,32 +553,96 @@ function renderOpcodes(c) {
   for (const k of lists) total += (opcodes[k] || []).length;
   badge.textContent = String(total);
 
+  const warpRefs = [];
+
   grid.innerHTML = lists
     .map((key) => {
       const items = opcodes[key] || [];
+      const hasWarp = items.some(isWarpOpcode);
       const body =
         items.length === 0
           ? `<div class="muted-sm" style="margin-top:8px">Empty (0 opcodes)</div>`
           : items
-              .map(
-                (op) => `
-              <div class="opcode-item">
-                <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
-                  <strong class="mono">#${escapeHtml(op.id)} ${escapeHtml(op.name || "Unknown")}</strong>
-                  <span class="count-badge">v${escapeHtml(op.version || "?")} · ${op.param_bytes ?? 0} B</span>
-                </div>
-                <div class="muted-sm mono" style="margin-top:3px">Flags: ${escapeHtml(op.flags ?? 0)}</div>
-                ${
+              .map((op, opIdx) => {
+                const paramsHtml =
                   op.params && Object.keys(op.params).length > 0
                     ? `<pre class="opcode-params-pre">${escapeHtml(JSON.stringify(op.params, null, 2))}</pre>`
-                    : ""
+                    : "";
+
+                if (isWarpOpcode(op)) {
+                  const wid = `warp-vis-${key}-${opIdx}`;
+                  const nPlanes = op.params.planes.length;
+                  const defaultPlane = nPlanes >= 2 ? "1" : "0";
+                  warpRefs.push({ wid, op, key, defaultPlane });
+
+                  const planeOpts =
+                    nPlanes >= 3
+                      ? `
+                        <option value="1" selected>Plane 1 (G)</option>
+                        <option value="0">Plane 0 (R)</option>
+                        <option value="2">Plane 2 (B)</option>
+                        <option value="ca_rb">Chromatic Δ (R−B)</option>
+                      `
+                      : `<option value="0" selected>Plane 0</option>`;
+
+                  return `
+                    <div class="opcode-item opcode-item-warp">
+                      <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap">
+                        <strong class="mono">#${escapeHtml(op.id)} ${escapeHtml(op.name || "Unknown")}</strong>
+                        <span class="count-badge">v${escapeHtml(op.version || "?")} · ${op.param_bytes ?? 0} B · Flags ${escapeHtml(op.flags ?? 0)}</span>
+                      </div>
+                      <div class="opcode-warp-layout">
+                        <div class="warp-vis-col">
+                          <div class="warp-vis-toolbar">
+                            <span class="control-label">Vector Field</span>
+                            <select class="compact-select" id="${wid}-bg" aria-label="Vector field backdrop">
+                              <option value="black" selected>Black (Vectors Only)</option>
+                              <option value="source">Source Image (Unwarped)</option>
+                              <option value="target">Target Image (Warped)</option>
+                            </select>
+                            <select class="compact-select" id="${wid}-plane" aria-label="Warp plane">${planeOpts}</select>
+                            <select class="compact-select" id="${wid}-scale" aria-label="Vector arrow scale">
+                              <option value="1" selected>1× (True)</option>
+                              <option value="2">2×</option>
+                              <option value="5">5×</option>
+                              <option value="10">10×</option>
+                              <option value="25">25×</option>
+                              <option value="50">50×</option>
+                            </select>
+                            <button class="btn btn-xs btn-secondary" id="${wid}-dl" type="button">Download PNG</button>
+                          </div>
+                          <div class="warp-canvas-wrap" title="Click to inspect full-size in lightbox">
+                            <canvas id="${wid}-canvas" class="warp-vector-canvas"></canvas>
+                          </div>
+                          <div id="${wid}-legend" class="warp-vis-legend muted-sm">
+                            <span class="warp-legend-item"><span class="warp-swatch-solid"></span>Target (output) border</span>
+                            <span class="warp-legend-item"><span class="warp-swatch-dashed"></span>Source footprint (pre-warp)</span>
+                            <span class="warp-legend-item">→ Arrows: source → target</span>
+                          </div>
+                          <div id="${wid}-stats" class="warp-vis-stats mono muted-sm"></div>
+                        </div>
+                        <div class="warp-params-col">
+                          <div class="muted-sm" style="margin-bottom:4px">Raw Decoded Parameters</div>
+                          ${paramsHtml}
+                        </div>
+                      </div>
+                    </div>`;
                 }
-              </div>`
-              )
+
+                return `
+                  <div class="opcode-item">
+                    <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
+                      <strong class="mono">#${escapeHtml(op.id)} ${escapeHtml(op.name || "Unknown")}</strong>
+                      <span class="count-badge">v${escapeHtml(op.version || "?")} · ${op.param_bytes ?? 0} B</span>
+                    </div>
+                    <div class="muted-sm mono" style="margin-top:3px">Flags: ${escapeHtml(op.flags ?? 0)}</div>
+                    ${paramsHtml}
+                  </div>`;
+              })
               .join("");
 
       return `
-        <div class="opcode-list-card">
+        <div class="opcode-list-card${hasWarp ? " has-warp" : ""}">
           <div style="display:flex;justify-content:space-between;align-items:center">
             <strong class="mono">${key}</strong>
             <span class="count-badge">${items.length}</span>
@@ -265,6 +651,96 @@ function renderOpcodes(c) {
         </div>`;
     })
     .join("");
+
+  // Wire up and draw each warp vector field canvas
+  for (const ref of warpRefs) {
+    const canvas = document.getElementById(`${ref.wid}-canvas`);
+    const bgSel = document.getElementById(`${ref.wid}-bg`);
+    const planeSel = document.getElementById(`${ref.wid}-plane`);
+    const scaleSel = document.getElementById(`${ref.wid}-scale`);
+    const legendEl = document.getElementById(`${ref.wid}-legend`);
+    const statsEl = document.getElementById(`${ref.wid}-stats`);
+    const dlBtn = document.getElementById(`${ref.wid}-dl`);
+    if (!canvas) continue;
+
+    let drawToken = 0;
+
+    const redraw = async () => {
+      const token = ++drawToken;
+      const bgMode = bgSel ? bgSel.value : "black";
+      const planeMode = planeSel ? planeSel.value : ref.defaultPlane;
+      const scale = Number(scaleSel ? scaleSel.value : 1) || 1;
+      let bgImage = null;
+
+      if ((bgMode === "source" || bgMode === "target") && fileId) {
+        const key = `${fileId}::${bgMode}`;
+        if (warpBgCache.has(key)) {
+          bgImage = warpBgCache.get(key);
+        } else {
+          if (statsEl) {
+            statsEl.textContent = `Rendering ${bgMode === "source" ? "unwarped source" : "warped target"} image…`;
+          }
+          try {
+            bgImage = await fetchWarpBackdropImage(fileId, bgMode);
+          } catch (err) {
+            if (token !== drawToken) return;
+            if (statsEl) statsEl.textContent = `Could not load ${bgMode} backdrop: ${err.message}`;
+            bgImage = null;
+          }
+          if (token !== drawToken) return;
+        }
+      }
+
+      const info = drawWarpVectorField(canvas, ref.op, c, { planeMode, scale, bgMode, bgImage });
+      if (legendEl) {
+        legendEl.classList.toggle("hidden", info.isCaDiff);
+      }
+      if (statsEl) {
+        statsEl.textContent =
+          `${info.kindLabel} · Max Δ ${info.maxSensorDisp.toFixed(1)} px (${info.pctDiag.toFixed(2)}% diag) · ` +
+          `Center (${info.cxNorm.toFixed(3)}, ${info.cyNorm.toFixed(3)}) · Sensor ${info.sw}×${info.sh} · Scale ${scale}×`;
+      }
+    };
+
+    if (bgSel) {
+      bgSel.addEventListener("change", redraw);
+    }
+    if (planeSel) {
+      planeSel.addEventListener("change", () => {
+        // Auto-boost scale when viewing subtle chromatic aberration (R-B)
+        if (planeSel.value === "ca_rb" && scaleSel && Number(scaleSel.value) < 25) {
+          scaleSel.value = "50";
+        } else if (planeSel.value !== "ca_rb" && scaleSel && Number(scaleSel.value) >= 25) {
+          scaleSel.value = "1";
+        }
+        redraw();
+      });
+    }
+    if (scaleSel) {
+      scaleSel.addEventListener("change", redraw);
+    }
+
+    const baseName = (fileId || "dng").split("/").pop().replace(/\.dng$/i, "");
+    if (dlBtn) {
+      dlBtn.addEventListener("click", () => {
+        const a = document.createElement("a");
+        a.href = canvas.toDataURL("image/png");
+        a.download = `${baseName}_${ref.op.name || "warp"}_vectors.png`;
+        a.click();
+      });
+    }
+
+    canvas.addEventListener("click", () => {
+      if (!onOpenLightbox) return;
+      const scale = Number(scaleSel ? scaleSel.value : 1) || 1;
+      const planeLabel = planeSel ? planeSel.options[planeSel.selectedIndex]?.text || "" : "";
+      const bgLabel = bgSel ? bgSel.options[bgSel.selectedIndex]?.text || "" : "";
+      const caption = `${ref.op.name || "Warp"} Vector Field · ${bgLabel} · ${planeLabel} · ${scale}× scale`;
+      onOpenLightbox(canvas.toDataURL("image/png"), caption, `${baseName}_warp_vectors.png`);
+    });
+
+    redraw();
+  }
 }
 
 export function renderCalibrationTab(fileId, previews, calib, { onOpenLightbox } = {}) {
@@ -272,5 +748,5 @@ export function renderCalibrationTab(fileId, previews, calib, { onOpenLightbox }
   renderWbAndPhotometry(calib);
   renderToneCurveSvg(calib);
   renderMatrices(calib);
-  renderOpcodes(calib);
+  renderOpcodes(calib, fileId, onOpenLightbox);
 }

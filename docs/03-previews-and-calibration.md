@@ -145,8 +145,33 @@ DNG Specification Chapter 7 defines three ordered lists of geometric and photome
 
 DngExplorer decodes all 14 standard DNG opcodes (`#1`–`#14`), displaying their version, payload byte size, flags (bit 0 = optional, bit 1 = can be skipped for preview), and structured parameters. For `WarpRectilinear` (`#1`), each color plane (`plane: 0, 1, 2` for R, G, B) carries 4 radial distortion polynomial coefficients `kr` and 2 tangential coefficients `kt`, plus the normalized optical `center` (`[cx, cy]`). When the three planes have slightly different `kr` values, the opcode is correcting **both geometric barrel/pincushion distortion and lateral chromatic aberration** in a single warp.
 
-> [!NOTE]
-> DngExplorer decodes and displays opcodes in Tab 3 for inspection, while the pure-Julia conversion pipeline in [Tab 5](05-conversion-pipeline.md) does **not** apply geometric warp opcodes. Comparing the Tab 5 pure-Julia output against the **Embedded Camera JPEG** (or Tab 3's `Full-Size` preview) lets you see exactly how much distortion correction the camera applies in software.
+### Warp Vector Field & Chromatic Δ (R−B) Visualization
+
+Whenever an opcode list contains a geometric warp (`#1 WarpRectilinear` or `#2 WarpFisheye`), DngExplorer expands that card and renders an interactive **Vector Field** diagram alongside the raw decoded JSON parameters (click the canvas to inspect full-size in the lightbox, or click **Download PNG**):
+
+- **White arrows (`source → target`):** At `1× (True)` scale, each arrow's tail sits at the pre-warp sensor coordinate `(x_src, y_src)` and its arrowhead lands directly on the corrected output coordinate `(x_dst, y_dst)`. Outward arrows indicate **barrel distortion correction** (corners pulled outward); inward arrows indicate **pincushion correction**.
+- **Solid white rectangle (Target border):** The resulting upright image frame after applying the transform.
+- **Dashed cyan curve (Source footprint):** The curved boundary on the raw sensor that maps onto the target border. Any sensor pixels lying *outside* the dashed curve are pushed outside the resulting image (cropped away by the rectilinear straightening).
+- **Backdrop selector:** Switch between **Black (Vectors Only)**, **Source Image (Unwarped)** (lazy-loaded unwarped render underneath the arrows so you can see curved lines at the arrow tails), and **Target Image (Warped)** (warped render underneath so you can see straightened features landing on the arrowheads).
+- **Plane & Scale selectors:** Inspect individual color planes (`Plane 0 (R)`, `Plane 1 (G)`, `Plane 2 (B)`) at `1× (True)` through `50×` amplification, or switch to **`Chromatic Δ (R−B)`**.
+
+#### Reading `Chromatic Δ (R−B)` (Lateral Chromatic Aberration)
+
+Because `WarpRectilinear` encodes three separate radial polynomials (one per R, G, B plane), a single opcode corrects two very different effects at once:
+
+1. **Shared geometric distortion** (often hundreds of pixels near the corners), which is nearly identical across R, G, and B.
+2. **Lateral chromatic aberration (LCA)** — the small magnification mismatch between wavelengths (typically ~0.5–3 px) that causes colored fringes on high-contrast edges.
+
+Because a ~1 px color shift is completely invisible next to a ~500 px barrel warp, **`Chromatic Δ (R−B)`** subtracts the Red and Blue warp maps (`x_src(B) − x_src(R)`), canceling out the shared geometric distortion and isolating **only the relative pixel shift between Red and Blue** (automatically boosted to `50×` scale so sub-pixel shifts are clearly visible):
+
+- **Arrow length** shows how far apart Red and Blue land on the sensor for the same scene point — i.e., how wide red/cyan-blue color fringing would be on high-contrast edges without software CA correction.
+- **Arrow direction (inward vs. outward)** shows which color is magnified slightly more in that zone of the frame:
+  - **Outward arrows (`B − R > 0`):** Blue is imaged slightly wider than Red.
+  - **Inward arrows (`B − R < 0`):** Red is imaged slightly wider than Blue.
+  - **Sign reversals across radius** reveal the multi-element / aspherical "S-curve" dispersion balance of the lens.
+
+> [!TIP]
+> You can also apply the decoded warp opcode live to the displayed image in [Tab 4](04-raw-sensor-inspector.md) (all non-Bayer views: `Raw Gray`, `R`, `G1`, `G2`, `B`) and in [Tab 5](05-conversion-pipeline.md) via **Apply DNG Lens Warp** (post-demosaic Stages 3–5, 1:1–400% zoom, `LibRaw` comparison, and full-res export). Toggling it ON while comparing against **Embedded Camera JPEG** in Tab 5 brings the pure-Julia render into pixel-level geometric alignment with the camera's in-camera JPEG.
 
 ---
 
@@ -162,7 +187,10 @@ DngExplorer decodes all 14 standard DNG opcodes (`#1`–`#14`), displaying their
 
 1. Open the Q3 DNG. The preview gallery shows 3 JPEGs (`720×480`, `1620×1080`, and `9520×6336` marked `Full-Size`).
 2. **White Balance & Photometry** shows `CFA / Bit Depth: RGGB · 14-bit` and a 4-value per-channel `BlackLevel (2×2)`.
-3. Scroll to **DNG Opcode Lists**: `OpcodeList3` contains **`#1 WarpRectilinear`** with decoded `planes` (`kr`, `kt`) and `center`. Comparing the Tab 3 full-size JPEG with the uncorrected Tab 5 Julia render reveals the rectilinear straightening baked into the Q3's 28mm lens profile.
+3. Scroll to **DNG Opcode Lists**: `OpcodeList3` contains **`#1 WarpRectilinear`** with decoded `planes` (`kr`, `kt`), `center`, and the live **Vector Field**:
+   - On `Plane 1 (G)` at `1× (True)`, the outward arrows reach **~519 px (9.1% of the half-diagonal)** at the corners — showing the substantial barrel distortion correction of the Summilux 28mm f/1.7 ASPH. Switch the backdrop between **Source Image (Unwarped)** and **Target Image (Warped)** to see exactly which outer sensor pixels fall outside the dashed cyan source footprint and get cropped away.
+   - Switch the plane dropdown to **`Chromatic Δ (R−B)`** (`50×`): the relative Red–Blue shift peaks at only **~1.1 px** (at `r ≈ 0.85–0.90` on a `9536×6344` sensor) and exhibits an aspherical S-curve dispersion reversal — slightly inward (`−0.4 px`) in the inner zone (`r ≈ 0.25–0.50`), reversing outward (`+1.1 px`) in the outer ring (`r ≈ 0.75–0.90`), and curling back inward (`−0.2 px`) in the extreme corners (`r ≈ 1.0`). This shows the lens is very well corrected for lateral CA optically, while relying on the opcode mainly for geometric barrel straightening.
+   - In [Tab 5](05-conversion-pipeline.md), toggle **Apply DNG Lens Warp** while comparing against **Embedded Camera JPEG** to verify the rectilinear straightening against Leica's in-camera rendering.
 
 ### Example 3 — Minimal thumbnail & early saturation ceiling (Leica M240)
 

@@ -1275,6 +1275,22 @@ function run_pipeline(
     end
     push!(timings, "demosaic ($(params.demosaic))" => (time_ns() - t0) / 1.0e6)
 
+    # Optional Stage 3b: DNG OpcodeList Geometric Warp (post-demosaic, linear camera RGB)
+    if params.apply_warp && params.crop_rect === nothing
+        warps = _extract_warp_opcodes(calib.opcodes)
+        if !isempty(warps)
+            t_w = time_ns()
+            mh, mw, _ = size(rgb)
+            rgb = _warp_rgb_image(
+                rgb, warps,
+                Float64(rx0), Float64(ry0), Float64(rw0), Float64(rh0),
+                Float64(rx0), Float64(ry0), Float64(rw0), Float64(rh0),
+                mh, mw, sensor_w, sensor_h,
+            )
+            push!(timings, "lens_warp" => (time_ns() - t_w) / 1.0e6)
+        end
+    end
+
     if params.stage === :demosaic
         should_orient && (rgb = _apply_orientation(rgb, calib.orientation))
         hr, hg, hb = _compute_rgb_histograms(rgb)
@@ -1493,6 +1509,61 @@ function render_pipeline_roi(
     sx0 = frame.base_rx0 + rel_sx0
     sy0 = frame.base_ry0 + rel_sy0
 
+    warps = (params.apply_warp && params.stage in (:demosaic, :color_matrix, :final)) ?
+        _extract_warp_opcodes(calib.opcodes) : _WarpOpcode[]
+
+    if !isempty(warps)
+        t0 = time_ns()
+        px0, py0, pw, ph = _warp_source_bbox(warps, sx0, sy0, sw, sh, sensor_w, sensor_h; pad=8)
+        roi_params = PipelineParams(
+            stage = :demosaic,
+            demosaic = params.demosaic,
+            wb_mode = params.wb_mode,
+            wb_gains = params.wb_gains,
+            exposure_ev = params.exposure_ev,
+            apply_baseline_exposure = params.apply_baseline_exposure,
+            color_space = params.color_space,
+            tone_curve = params.tone_curve,
+            apply_crop = false,
+            apply_warp = false,
+            preview_max_dim = 0,
+            crop_rect = (px0, py0, pw, ph),
+        )
+        res_dm = run_pipeline(raw, calib, roi_params)
+        timings = copy(res_dm.timings_ms)
+        src_rgb = res_dm.image
+        if params.demosaic === :half
+            src_rgb = _upscale_2x_nearest(src_rgb, ph, pw)
+        end
+
+        t_w = time_ns()
+        img = _warp_rgb_image(
+            src_rgb, warps,
+            Float64(px0), Float64(py0), Float64(pw), Float64(ph),
+            Float64(sx0), Float64(sy0), Float64(sw), Float64(sh),
+            sh, sw, sensor_w, sensor_h,
+        )
+        push!(timings, "lens_warp" => (time_ns() - t_w) / 1.0e6)
+
+        if params.stage === :color_matrix || params.stage === :final
+            t_cm = time_ns()
+            is_final = (params.stage === :final)
+            _stage_color_matrix!(img, calib, params.color_space, !is_final)
+            push!(timings, "color_matrix ($(params.color_space))" => (time_ns() - t_cm) / 1.0e6)
+        end
+        if params.stage === :final
+            t_tc = time_ns()
+            _stage_exposure_and_tone!(img, calib, params)
+            push!(timings, "tone_curve ($(params.tone_curve))" => (time_ns() - t_tc) / 1.0e6)
+        end
+        if calib.orientation in 2:8
+            img = _apply_orientation(img, calib.orientation)
+        end
+        hr, hg, hb = _compute_rgb_histograms(img)
+        total_ms = (time_ns() - t0) / 1.0e6
+        return PipelineResult(img, size(img, 2), size(img, 1), params.stage, params.demosaic, timings, total_ms, hr, hg, hb)
+    end
+
     # Even-aligned 8px margin strictly inside valid crop box (protects 5x5 Malvar / 7x7 RCD & avoids junk borders)
     pad = 8
     max_x = frame.base_rx0 + frame.base_rw
@@ -1514,6 +1585,7 @@ function render_pipeline_roi(
         color_space = params.color_space,
         tone_curve = params.tone_curve,
         apply_crop = false,
+        apply_warp = false,
         preview_max_dim = 0,
         crop_rect = (px0, py0, pw, ph),
     )
@@ -1545,6 +1617,61 @@ function render_pipeline_roi(
     return PipelineResult(out_img, size(out_img, 2), size(out_img, 1), res.stage, res.demosaic, res.timings_ms, total_ms, hr, hg, hb)
 end
 
+function _warp_oriented_ref(
+    ref::Array{T, 3},
+    inv_max::Float32,
+    warps::Vector{_WarpOpcode},
+    sensor_w::Int,
+    sensor_h::Int,
+    orientation::Int,
+    ux0::Int,
+    uy0::Int,
+    sub_w::Int,
+    sub_h::Int,
+    out_w::Int,
+    out_h::Int,
+)::Array{Float32, 3} where {T<:Unsigned}
+    ref_h, ref_w, _ = size(ref)
+    out = Array{Float32, 3}(undef, out_h, out_w, 3)
+    sw_f = Float64(sensor_w)
+    sh_f = Float64(sensor_h)
+    step_x = Float64(sub_w) / Float64(out_w)
+    step_y = Float64(sub_h) / Float64(out_h)
+    max_rx = Float64(ref_w)
+    max_ry = Float64(ref_h)
+
+    Threads.@threads for ox in 1:out_w
+        full_ux = Float64(ux0) + (Float64(ox) - 0.5) * step_x
+        @inbounds for oy in 1:out_h
+            full_uy = Float64(uy0) + (Float64(oy) - 0.5) * step_y
+            xd, yd = _inv_orient_point_f64(full_ux, full_uy, sw_f, sh_f, orientation)
+            for ch in 1:3
+                xs, ys = _eval_warp_chain(warps, ch, xd, yd, sw_f, sh_f)
+                rx, ry = _fwd_orient_point_f64(xs, ys, sw_f, sh_f, orientation)
+                fx = rx + 0.5
+                fy = ry + 0.5
+                if fx < 0.5 || fx > max_rx + 0.5 || fy < 0.5 || fy > max_ry + 0.5
+                    out[oy, ox, ch] = 0.0f0
+                else
+                    cx = clamp(fx, 1.0, max_rx)
+                    cy = clamp(fy, 1.0, max_ry)
+                    x0 = floor(Int, cx); y0 = floor(Int, cy)
+                    x1 = min(x0 + 1, ref_w); y1 = min(y0 + 1, ref_h)
+                    tx = Float32(cx - x0); ty = Float32(cy - y0)
+                    v00 = Float32(ref[y0, x0, ch]) * inv_max
+                    v10 = Float32(ref[y0, x1, ch]) * inv_max
+                    v01 = Float32(ref[y1, x0, ch]) * inv_max
+                    v11 = Float32(ref[y1, x1, ch]) * inv_max
+                    top = v00 + tx * (v10 - v00)
+                    bot = v01 + tx * (v11 - v01)
+                    out[oy, ox, ch] = top + ty * (bot - top)
+                end
+            end
+        end
+    end
+    return out
+end
+
 function _slice_libraw_to_result(
     ref::Array{T, 3},
     raw::RawSensorData,
@@ -1558,6 +1685,7 @@ function _slice_libraw_to_result(
     frame = _full_upright_frame(sensor_w, sensor_h, calib, params.apply_crop)
     ref_h, ref_w, _ = size(ref)
     inv_max = T === UInt16 ? (1.0f0 / 65535.0f0) : (1.0f0 / 255.0f0)
+    warps = params.apply_warp ? _extract_warp_opcodes(calib.opcodes) : _WarpOpcode[]
 
     if roi !== nothing
         ux = clamp(roi[1], 0, max(0, frame.full_w - 1))
@@ -1570,14 +1698,21 @@ function _slice_libraw_to_result(
         r2 = clamp(frame.crop_uy0 + uy + uh, r1, ref_h)
         sub_h = r2 - r1 + 1
         sub_w = c2 - c1 + 1
-        img = Array{Float32, 3}(undef, sub_h, sub_w, 3)
-        Threads.@threads for c in 1:sub_w
-            sc = c1 + c - 1
-            @inbounds for r in 1:sub_h
-                sr = r1 + r - 1
-                img[r, c, 1] = Float32(ref[sr, sc, 1]) * inv_max
-                img[r, c, 2] = Float32(ref[sr, sc, 2]) * inv_max
-                img[r, c, 3] = Float32(ref[sr, sc, 3]) * inv_max
+        if !isempty(warps)
+            img = _warp_oriented_ref(
+                ref, inv_max, warps, sensor_w, sensor_h, calib.orientation,
+                c1 - 1, r1 - 1, sub_w, sub_h, sub_w, sub_h,
+            )
+        else
+            img = Array{Float32, 3}(undef, sub_h, sub_w, 3)
+            Threads.@threads for c in 1:sub_w
+                sc = c1 + c - 1
+                @inbounds for r in 1:sub_h
+                    sr = r1 + r - 1
+                    img[r, c, 1] = Float32(ref[sr, sc, 1]) * inv_max
+                    img[r, c, 2] = Float32(ref[sr, sc, 2]) * inv_max
+                    img[r, c, 3] = Float32(ref[sr, sc, 3]) * inv_max
+                end
             end
         end
     else
@@ -1588,23 +1723,36 @@ function _slice_libraw_to_result(
         r2 = clamp(frame.crop_uy0 + frame.full_h, r1, ref_h)
         sub_h = r2 - r1 + 1
         sub_w = c2 - c1 + 1
-        img_full = Array{Float32, 3}(undef, sub_h, sub_w, 3)
-        Threads.@threads for c in 1:sub_w
-            sc = c1 + c - 1
-            @inbounds for r in 1:sub_h
-                sr = r1 + r - 1
-                img_full[r, c, 1] = Float32(ref[sr, sc, 1]) * inv_max
-                img_full[r, c, 2] = Float32(ref[sr, sc, 2]) * inv_max
-                img_full[r, c, 3] = Float32(ref[sr, sc, 3]) * inv_max
+        if !isempty(warps)
+            out_w, out_h = if params.preview_max_dim > 0 && max(sub_h, sub_w) > params.preview_max_dim
+                sc = Float64(params.preview_max_dim) / Float64(max(sub_h, sub_w))
+                (max(1, round(Int, sub_w * sc)), max(1, round(Int, sub_h * sc)))
+            else
+                (sub_w, sub_h)
             end
+            img = _warp_oriented_ref(
+                ref, inv_max, warps, sensor_w, sensor_h, calib.orientation,
+                c1 - 1, r1 - 1, sub_w, sub_h, out_w, out_h,
+            )
+        else
+            img_full = Array{Float32, 3}(undef, sub_h, sub_w, 3)
+            Threads.@threads for c in 1:sub_w
+                sc = c1 + c - 1
+                @inbounds for r in 1:sub_h
+                    sr = r1 + r - 1
+                    img_full[r, c, 1] = Float32(ref[sr, sc, 1]) * inv_max
+                    img_full[r, c, 2] = Float32(ref[sr, sc, 2]) * inv_max
+                    img_full[r, c, 3] = Float32(ref[sr, sc, 3]) * inv_max
+                end
+            end
+            img = params.preview_max_dim > 0 ? _downsample_rgb_f32(img_full, params.preview_max_dim) : img_full
         end
-        img = params.preview_max_dim > 0 ? _downsample_rgb_f32(img_full, params.preview_max_dim) : img_full
     end
 
     slice_ms = (time_ns() - t0) / 1.0e6
     timings = Pair{String, Float64}[
         "libraw_dcraw_process" => libraw_ms,
-        "slice_float32" => slice_ms,
+        isempty(warps) ? ("slice_float32" => slice_ms) : ("slice_and_warp" => slice_ms),
     ]
     hr, hg, hb = _compute_rgb_histograms(img)
     return PipelineResult(img, size(img, 2), size(img, 1), :final, :libraw, timings, libraw_ms + slice_ms, hr, hg, hb)
@@ -1654,9 +1802,31 @@ function convert_dng(
 
         t0 = time_ns()
         inv_max = output_bps == 16 ? (1.0f0 / 65535.0f0) : (1.0f0 / 255.0f0)
-        img_full = _ref_to_f32(ref, inv_max)
-        img = params.preview_max_dim > 0 ? _downsample_rgb_f32(img_full, params.preview_max_dim) : img_full
-        push!(timings, "convert_float32" => (time_ns() - t0) / 1.0e6)
+        if params.apply_warp
+            doc = parse_dng(path)
+            calib = extract_calibration(doc)
+            warps = _extract_warp_opcodes(calib.opcodes)
+            if !isempty(warps)
+                ref_h, ref_w, _ = size(ref)
+                sw_s, sh_s = (calib.orientation in 5:8) ? (ref_h, ref_w) : (ref_w, ref_h)
+                out_w, out_h = if params.preview_max_dim > 0 && max(ref_h, ref_w) > params.preview_max_dim
+                    sc = Float64(params.preview_max_dim) / Float64(max(ref_h, ref_w))
+                    (max(1, round(Int, ref_w * sc)), max(1, round(Int, ref_h * sc)))
+                else
+                    (ref_w, ref_h)
+                end
+                img = _warp_oriented_ref(ref, inv_max, warps, sw_s, sh_s, calib.orientation, 0, 0, ref_w, ref_h, out_w, out_h)
+                push!(timings, "convert_and_warp" => (time_ns() - t0) / 1.0e6)
+            else
+                img_full = _ref_to_f32(ref, inv_max)
+                img = params.preview_max_dim > 0 ? _downsample_rgb_f32(img_full, params.preview_max_dim) : img_full
+                push!(timings, "convert_float32" => (time_ns() - t0) / 1.0e6)
+            end
+        else
+            img_full = _ref_to_f32(ref, inv_max)
+            img = params.preview_max_dim > 0 ? _downsample_rgb_f32(img_full, params.preview_max_dim) : img_full
+            push!(timings, "convert_float32" => (time_ns() - t0) / 1.0e6)
+        end
 
         hr, hg, hb = _compute_rgb_histograms(img)
         total_ms = (time_ns() - t_start) / 1.0e6
