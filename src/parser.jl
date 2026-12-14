@@ -744,6 +744,8 @@ function _parse_ifd(
                 push!(raw_spans, _RawSpan(80, voff, blen, :makernote, "MakerNote Data", path))
             elseif id in (0xc740, 0xc741, 0xc74e) # OpcodeList1/2/3
                 push!(raw_spans, _RawSpan(85, voff, blen, :opcode, "$(t_label)", path))
+            elseif id == 0xcd41 # C2PA Content Credentials (JUMBF Manifest Store)
+                push!(raw_spans, _RawSpan(85, voff, blen, :c2pa, "C2PA Content Credentials (JUMBF)", path))
             else
                 push!(raw_spans, _RawSpan(50, voff, blen, :tag_data, "$(t_label) data", path))
             end

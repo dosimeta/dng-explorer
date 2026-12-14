@@ -28,7 +28,8 @@ function renderSummaryCards(doc) {
     (bd.tag_data || 0) +
     (bd.xmp || 0) +
     (bd.makernote || 0) +
-    (bd.opcode || 0);
+    (bd.opcode || 0) +
+    (bd.c2pa || 0);
 
   const mp = s.raw_width && s.raw_height ? ((s.raw_width * s.raw_height) / 1e6).toFixed(1) : "—";
   const endianStr = doc.endian === "big" ? "Big-Endian (MM)" : "Little-Endian (II)";
@@ -64,7 +65,7 @@ function renderSummaryCards(doc) {
     {
       label: "Metadata & Extras",
       value: formatBytes(metaBytes),
-      sub: `XMP: ${s.has_xmp ? "Yes" : "No"} · MakerNote: ${s.has_makernote ? "Yes" : "No"} · Opcodes: ${s.opcode_count ?? 0}`,
+      sub: `XMP: ${s.has_xmp ? "Yes" : "No"} · MakerNote: ${s.has_makernote ? "Yes" : "No"} · Opcodes: ${s.opcode_count ?? 0}${s.has_c2pa ? " · C2PA: Yes" : ""}`,
     },
   ];
 

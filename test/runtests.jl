@@ -24,7 +24,7 @@ const ALL_SAMPLES = [
 
 const VALID_SPAN_CATEGORIES = Set([
     :header, :ifd, :tag_data, :xmp, :makernote,
-    :preview_data, :raw_data, :opcode, :padding,
+    :preview_data, :raw_data, :opcode, :c2pa, :padding,
 ])
 
 function get_server_port(srv)::Int
@@ -1344,6 +1344,119 @@ end
             finally
                 close(srv_m)
             end
+        end
+    end
+
+    # =========================================================================
+    # 11. C2PA Content Credentials (Leica M EV1 & Leica Q3 43 Monochrom)
+    # =========================================================================
+    @testset "11. C2PA Content Credentials" begin
+        # Non-C2PA samples
+        @test !has_c2pa(docs["m240"])
+        @test !has_c2pa(docs["q3"])
+        @test extract_c2pa(docs["m240"])["present"] == false
+        @test extract_c2pa_thumbnail(docs["m240"]) === nothing
+
+        # Leica M EV1 has full C2PA Content Credentials
+        @test has_c2pa(docs["mev1"])
+        @test any(sp -> sp.category === :c2pa, docs["mev1"].spans)
+        c2pa_mev1 = extract_c2pa(docs["mev1"]; verify=true)
+        @test c2pa_mev1["present"] == true
+        @test c2pa_mev1["ifd_path"] == "IFD0"
+        @test c2pa_mev1["tag_id"] == "0xCD41"
+        @test c2pa_mev1["byte_length"] == 75776
+        @test occursin("M EV1", c2pa_mev1["claim"]["generator"])
+        @test c2pa_mev1["verification"]["verified_locally"] == true
+        @test c2pa_mev1["verification"]["data_hash_ok"] == true
+        @test c2pa_mev1["verification"]["assertions_ok"] == true
+        @test c2pa_mev1["verification"]["assertions_verified"] == 4
+        @test c2pa_mev1["verification"]["signature_ok"] == true
+        @test c2pa_mev1["verification"]["cert_chain_ok"] == true
+        @test length(c2pa_mev1["certificates"]) == 2
+        @test c2pa_mev1["certificates"][1]["subject_fields"]["CN"] == "LEICA M EV1"
+        @test c2pa_mev1["certificates"][1]["subject_fields"]["serialNumber"] == "6121259"
+        @test !isempty(c2pa_mev1["boxes"])
+
+        thumb_mev1 = extract_c2pa_thumbnail(docs["mev1"])
+        @test thumb_mev1 !== nothing
+        @test thumb_mev1[2] == "image/jpeg"
+        @test length(thumb_mev1[1]) > 10000
+        @test thumb_mev1[1][1:2] == UInt8[0xff, 0xd8]
+
+        # Leica Q3 43 Monochrom C2PA + tamper detection
+        if isfile(Q3_MONO_PATH)
+            m_doc = parse_dng(Q3_MONO_PATH)
+            @test has_c2pa(m_doc)
+            @test any(sp -> sp.category === :c2pa, m_doc.spans)
+            c2pa_mono = extract_c2pa(m_doc; verify=true)
+            @test c2pa_mono["present"] == true
+            @test c2pa_mono["byte_length"] == 113152
+            @test occursin("LEICA Q3 43 MONO", c2pa_mono["claim"]["generator"])
+            @test c2pa_mono["verification"]["verified_locally"] == true
+            @test c2pa_mono["verification"]["data_hash_ok"] == true
+            @test c2pa_mono["verification"]["assertions_ok"] == true
+            @test c2pa_mono["verification"]["assertions_verified"] == 4
+            @test c2pa_mono["verification"]["signature_ok"] == true
+            @test c2pa_mono["verification"]["cert_chain_ok"] == true
+            @test length(c2pa_mono["certificates"]) == 2
+            @test c2pa_mono["certificates"][1]["subject_fields"]["CN"] == "LEICA Q3 43 MONO"
+            @test c2pa_mono["certificates"][1]["subject_fields"]["serialNumber"] == "6246531"
+            @test length(c2pa_mono["data_hash"]["exclusions"]) == 5
+
+            thumb_mono = extract_c2pa_thumbnail(m_doc)
+            @test thumb_mono !== nothing
+            @test thumb_mono[2] == "image/jpeg"
+            @test thumb_mono[1][1:2] == UInt8[0xff, 0xd8]
+        end
+
+        # Tamper detection: flipping 1 pixel byte in a copy must fail c2pa.hash.data
+        mktempdir() do td
+            tampered_path = joinpath(td, "tampered_mev1.DNG")
+            cp(MEV1_PATH, tampered_path)
+            open(tampered_path, "r+") do io
+                seek(io, 100_000) # inside raw pixel data, outside all exclusions
+                b = read(io, UInt8)
+                seek(io, 100_000)
+                write(io, b ⊻ 0x01)
+            end
+            t_doc = parse_dng(tampered_path)
+            t_c2pa = extract_c2pa(t_doc; verify=true)
+            @test t_c2pa["present"] == true
+            @test t_c2pa["verification"]["data_hash_ok"] == false
+            @test t_c2pa["verification"]["verified_locally"] == false
+            # Signature over the unmodified claim still verifies, proving tamper is isolated to file bytes
+            @test t_c2pa["verification"]["signature_ok"] == true
+        end
+
+        # HTTP API endpoints for C2PA
+        srv_c = DngExplorer.serve(; dir=SAMPLE_DIR, host="127.0.0.1", port=0, async=true)
+        try
+            pc = get_server_port(srv_c)
+            bc = "http://127.0.0.1:$pc"
+
+            r_st = HTTP.get("$bc/api/dng/structure?file=mev1/L1000291.DNG")
+            @test r_st.status == 200
+            @test JSON.parse(String(r_st.body))["summary"]["has_c2pa"] == true
+
+            r_c2 = HTTP.get("$bc/api/dng/c2pa?file=mev1/L1000291.DNG")
+            @test r_c2.status == 200
+            j_c2 = JSON.parse(String(r_c2.body))
+            @test j_c2["present"] == true
+            @test j_c2["verification"]["verified_locally"] == true
+            @test j_c2["thumbnail_url"] !== nothing
+
+            r_th = HTTP.get("$bc/api/dng/c2pa/thumbnail?file=mev1/L1000291.DNG")
+            @test r_th.status == 200
+            @test r_th.body[1:2] == UInt8[0xff, 0xd8]
+
+            r_no = HTTP.get("$bc/api/dng/c2pa?file=m240/L1002699.DNG")
+            @test r_no.status == 200
+            @test JSON.parse(String(r_no.body))["present"] == false
+
+            r_no_th = HTTP.get("$bc/api/dng/c2pa/thumbnail?file=m240/L1002699.DNG"; status_exception=false)
+            @test r_no_th.status == 404
+        finally
+            close(srv_c)
         end
     end
 

@@ -204,7 +204,7 @@ function cmd_inspect(args::Vector{String})
     for sp in doc.spans
         totals[sp.category] = get(totals, sp.category, Int64(0)) + sp.length
     end
-    cat_order = (:header, :ifd, :tag_data, :xmp, :makernote, :opcode, :preview_data, :raw_data, :padding)
+    cat_order = (:header, :ifd, :tag_data, :xmp, :makernote, :opcode, :c2pa, :preview_data, :raw_data, :padding)
     for cat in cat_order
         n = get(totals, cat, Int64(0))
         pct = doc.file_size > 0 ? 100.0 * n / doc.file_size : 0.0
@@ -283,6 +283,29 @@ function cmd_inspect(args::Vector{String})
         end
     end
     println()
+
+    if has_c2pa(doc)
+        c2pa = extract_c2pa(doc; verify=true)
+        ver = c2pa["verification"]
+        clm = c2pa["claim"]
+        sig = c2pa["signature"]
+        dh = c2pa["data_hash"]
+        _print_hr("C2PA Content Credentials (Tag 0xCD41)")
+        @printf("  Status (local):     %s  (%.1f ms)\n", ver["verified_locally"] ? "VERIFIED OK" : "FAILED / INCOMPLETE", c2pa["parse_ms"])
+        @printf("  JUMBF Store:        %s @ 0x%08X  (%s, %d manifest(s))\n", c2pa["ifd_path"], c2pa["offset"], _fmt_bytes(c2pa["byte_length"]), c2pa["manifest_count"])
+        @printf("  Claim Generator:    %s\n", clm["generator"])
+        @printf("  Assertion Hashes:   %s (%d/%d matched)\n", ver["assertions_ok"] ? "OK" : "FAIL", ver["assertions_verified"], ver["assertions_total"])
+        if dh !== nothing
+            @printf("  File Data Hash:     %s (%s, %d exclusions)\n", ver["data_hash_ok"] ? "OK" : "FAIL", dh["alg"], length(dh["exclusions"]))
+        end
+        @printf("  COSE Signature:     %s (%s — %s)\n", ver["signature_ok"] ? "OK" : "FAIL", sig["alg_name"], sig["message"])
+        @printf("  Cert Chain:         %s (%s)\n", ver["cert_chain_ok"] ? "OK" : "FAIL", ver["cert_chain_message"])
+        for cert in c2pa["certificates"]
+            @printf("    - [%d] %s\n        Subject: %s\n        Issuer:  %s\n        Valid:   %s -> %s\n",
+                cert["index"], cert["role"], cert["subject"], cert["issuer"], cert["not_before"], cert["not_after"])
+        end
+        println()
+    end
 
     if decode_raw_flag
         _print_hr("Raw Sensor Statistics (LibRaw_jll)")

@@ -8,6 +8,7 @@ import { initCalibrationTab, renderCalibrationTab } from "./calibration.js";
 import { initRawViewer, loadRawTab } from "./rawviewer.js";
 import { initPipelineTab, loadPipelineTab } from "./pipeline.js";
 import { initNoiseTab, loadNoiseTab } from "./noise.js";
+import { initC2paTab, loadC2paTab } from "./c2pa.js";
 
 const state = {
   files: [],
@@ -100,18 +101,29 @@ async function fetchCalibration(fileId) {
 
 function updateTopbarMeta(doc) {
   const metaEl = document.getElementById("topbar-meta");
+  const c2paDot = document.getElementById("tab-c2pa-dot");
   if (!doc) {
     metaEl.innerHTML = `<span class="meta-pill muted">No file loaded</span>`;
+    if (c2paDot) c2paDot.classList.add("hidden");
     return;
   }
   const s = doc.summary || {};
   const endianLabel = doc.endian === "big" ? "MM (Big-Endian)" : "II (Little-Endian)";
+  const c2paPill = s.has_c2pa
+    ? `<button class="meta-pill c2pa-pill" id="topbar-c2pa-pill" type="button" title="C2PA Content Credentials embedded — click to inspect">C2PA ✓</button>`
+    : "";
   metaEl.innerHTML = `
     <span class="meta-pill accent">${s.camera_model || "Unknown Camera"}</span>
     <span class="meta-pill mono">${s.raw_width || "?"}×${s.raw_height || "?"} · ${s.cfa_pattern || "?"} · ${s.bits_per_sample || "?"}-bit</span>
     <span class="meta-pill cyan mono">${endianLabel}</span>
     <span class="meta-pill mono">${formatBytes(doc.file_size)}</span>
+    ${c2paPill}
   `;
+  if (c2paDot) c2paDot.classList.toggle("hidden", !s.has_c2pa);
+  const pillBtn = document.getElementById("topbar-c2pa-pill");
+  if (pillBtn) {
+    pillBtn.addEventListener("click", () => switchTab("c2pa"));
+  }
 }
 
 async function ensureTabLoaded(tabName, fileId, options = {}) {
@@ -154,6 +166,11 @@ async function ensureTabLoaded(tabName, fileId, options = {}) {
       await loadPipelineTab(fileId, calib, previewsData.previews || []);
     } else if (tabName === "noise") {
       await loadNoiseTab(fileId, getFileCache(fileId));
+    } else if (tabName === "c2pa") {
+      await loadC2paTab(fileId, getFileCache(fileId), {
+        onOpenLightbox: openLightbox,
+        onJumpToHex: jumpToHex,
+      });
     }
   } catch (err) {
     console.error(err);
@@ -311,6 +328,7 @@ function init() {
   initRawViewer();
   initPipelineTab({ getCurrentFile: () => state.currentFile });
   initNoiseTab();
+  initC2paTab();
 
   refreshFileList();
 }

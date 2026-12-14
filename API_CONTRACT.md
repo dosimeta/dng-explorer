@@ -15,6 +15,9 @@ All workers (`parser`, `pipeline`, `web-ui`, `verifier`) must adhere to this exa
 - `get_tag(node::IfdNode, id::Integer) -> Union{TagEntry, Nothing}`
 - `extract_previews(doc::DngDocument) -> Vector{EmbeddedPreview}`
 - `extract_calibration(doc::DngDocument) -> ColorCalibration`
+- `has_c2pa(doc::DngDocument) -> Bool`
+- `extract_c2pa(doc::DngDocument; verify::Bool=true) -> Dict{String, Any}`
+- `extract_c2pa_thumbnail(doc::DngDocument) -> Union{Tuple{Vector{UInt8}, String}, Nothing}`
 - `interpolate_color_matrix(calib::ColorCalibration; cct::Union{Real, Nothing}=nothing) -> Matrix{Float64}` (optional helper)
 
 ### Raw Decoder, Analysis & Pipeline (`pipeline` worker)
@@ -120,6 +123,7 @@ Response `200 OK`:
     "opcode_count": 0,
     "has_xmp": true,
     "has_makernote": true,
+    "has_c2pa": false,
     "byte_breakdown": {
       "header": 8,
       "ifd": 1200,
@@ -129,6 +133,7 @@ Response `200 OK`:
       "preview_data": 12345,
       "raw_data": 28400000,
       "opcode": 0,
+      "c2pa": 0,
       "padding": 100
     }
   },
@@ -210,6 +215,12 @@ Response `200 OK`:
 ### `GET /api/dng/preview-image?file=...&ifd=...`
 Response `200 OK`:
 - Binary `image/jpeg` (direct extracted bytes when `is_jpeg == true`, or encoded PNG `image/png` if uncompressed preview).
+
+### `GET /api/dng/c2pa?file=...&verify=1`
+Parses and cryptographically verifies the C2PA Content Credentials JUMBF manifest store embedded in TIFF tag `0xCD41` (52545). Returns `{ "present": false, ... }` when the file has no C2PA tag, or `{ "present": true, "claim": ..., "signature": ..., "certificates": [...], "data_hash": ..., "assertions": [...], "boxes": [...], "verification": { "verified_locally": true, "data_hash_ok": true, "assertions_ok": true, "signature_ok": true, "cert_chain_ok": true, ... }, "thumbnail_url": "/api/dng/c2pa/thumbnail?file=..." }`.
+
+### `GET /api/dng/c2pa/thumbnail?file=...`
+Returns the embedded signed C2PA claim thumbnail (`image/jpeg` or `image/png`) directly from the JUMBF store (`404` if absent).
 
 ### `GET /api/dng/calibration?file=...`
 Response `200 OK`:

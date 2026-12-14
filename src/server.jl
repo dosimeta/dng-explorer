@@ -595,6 +595,7 @@ function _handle_structure(state::ServerState, q::AbstractDict)
         "preview_data" => 0,
         "raw_data" => 0,
         "opcode" => 0,
+        "c2pa" => 0,
         "padding" => 0,
     )
     for sp in doc.spans
@@ -623,6 +624,7 @@ function _handle_structure(state::ServerState, q::AbstractDict)
         "opcode_count" => opcode_count,
         "has_xmp" => (doc.xmp_xml !== nothing && !isempty(doc.xmp_xml)),
         "has_makernote" => _has_makernote_node(doc.ifds),
+        "has_c2pa" => has_c2pa(doc),
         "byte_breakdown" => breakdown,
     )
 
@@ -771,6 +773,41 @@ function _handle_preview_image(state::ServerState, q::AbstractDict)
         200,
         ["Content-Type" => "application/octet-stream"],
         chosen.bytes,
+    )
+end
+
+function _handle_c2pa(state::ServerState, q::AbstractDict)
+    file_param = get(q, "file", "")
+    path = _resolve_dng_path(state, file_param)
+    doc = _get_doc(state, path)
+    verify = _parse_bool_param(q, "verify", true)
+    res = extract_c2pa(doc; verify=verify)
+    if get(res, "present", false) == true && get(res, "thumbnail", nothing) !== nothing
+        enc_file = HTTP.URIs.escapeuri(String(file_param))
+        res["thumbnail_url"] = "/api/dng/c2pa/thumbnail?file=$(enc_file)"
+    else
+        res["thumbnail_url"] = nothing
+    end
+    return _json_response(res)
+end
+
+function _handle_c2pa_thumbnail(state::ServerState, q::AbstractDict)
+    file_param = get(q, "file", "")
+    path = _resolve_dng_path(state, file_param)
+    doc = _get_doc(state, path)
+    thumb = extract_c2pa_thumbnail(doc)
+    thumb === nothing && throw(ServerError(404, "No C2PA signed thumbnail found in file"))
+    bytes, mime = thumb
+    ext = occursin("png", lowercase(mime)) ? "png" : "jpg"
+    safe_name = replace(first(splitext(basename(path))) * "_c2pa_thumb", r"[^A-Za-z0-9._-]" => "_")
+    return HTTP.Response(
+        200,
+        [
+            "Content-Type" => mime,
+            "Content-Disposition" => "inline; filename=\"$(safe_name).$(ext)\"",
+            "Cache-Control" => "private, max-age=300",
+        ],
+        bytes,
     )
 end
 
@@ -1281,6 +1318,10 @@ function _route_request(state::ServerState, req::HTTP.Request)
             return _handle_preview_image(state, q)
         elseif method == "GET" && path == "/api/dng/calibration"
             return _handle_calibration(state, q)
+        elseif method == "GET" && path == "/api/dng/c2pa"
+            return _handle_c2pa(state, q)
+        elseif method == "GET" && path == "/api/dng/c2pa/thumbnail"
+            return _handle_c2pa_thumbnail(state, q)
         elseif method == "GET" && path == "/api/dng/raw/stats"
             return _handle_raw_stats(state, q)
         elseif method == "GET" && path == "/api/dng/raw/view"

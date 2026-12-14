@@ -92,6 +92,14 @@
         </svg>
         <span>6. Noise Analysis</span>
       </button>
+      <button class="tab-btn" role="tab" aria-selected="false" data-tab="c2pa" id="tab-btn-c2pa">
+        <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+          <path d="M8 2L3 4.2v3.6c0 3.2 2.1 5.6 5 6.4 2.9-.8 5-3.2 5-6.4V4.2L8 2z" stroke-linejoin="round" />
+          <path d="M5.7 8.1L7.3 9.7 10.5 6.4" stroke-linecap="round" stroke-linejoin="round" />
+        </svg>
+        <span>7. C2PA Credentials</span>
+        <span id="tab-c2pa-dot" class="tab-presence-dot hidden" title="C2PA manifest present"></span>
+      </button>
     </nav>
 
     <!-- Main Workspace -->
@@ -850,6 +858,102 @@
                   </tr>
                 </thead>
                 <tbody id="noise-hot-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- =============================================================== -->
+      <!-- TAB 7: CONTENT CREDENTIALS (C2PA / JUMBF / COSE_Sign1 / X.509)  -->
+      <!-- =============================================================== -->
+      <section class="tab-panel" data-panel="c2pa" id="panel-c2pa">
+        <div id="c2pa-loading-badge" class="loading-inline hidden">Parsing &amp; cryptographically verifying C2PA manifest…</div>
+
+        <!-- Empty State (no C2PA tag in file) -->
+        <div id="c2pa-empty-state" class="panel-card c2pa-empty-card hidden">
+          <div class="c2pa-empty-inner">
+            <svg class="c2pa-empty-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+              <path d="M12 3L4 6.5v5.3c0 4.8 3.2 8.4 8 9.7 4.8-1.3 8-4.9 8-9.7V6.5L12 3z" stroke-linejoin="round" />
+              <path d="M9 12h6" stroke-linecap="round" opacity="0.6" />
+            </svg>
+            <h2>No C2PA Content Credentials Found</h2>
+            <p><code id="c2pa-empty-filename">This file</code> does not contain a C2PA JUMBF Manifest Store in TIFF tag <code>0xCD41</code> (52545).</p>
+            <p class="muted-sm">Select a C2PA-signed DNG (such as a Leica M EV1 or Leica Q3 43 Monochrom image) to inspect its hardware signature, X.509 certificate chain, signed assertions, and file integrity hash.</p>
+          </div>
+        </div>
+
+        <!-- Populated C2PA Inspector -->
+        <div id="c2pa-content" class="c2pa-stack hidden">
+          <!-- Row 1: Overall Status Banner & 4 Verification Check Cards -->
+          <div id="c2pa-status-banner" class="c2pa-banner"></div>
+          <div id="c2pa-verify-cards" class="c2pa-verify-grid"></div>
+
+          <!-- Row 2: Claim & Signed Thumbnail | X.509 Certificate Chain -->
+          <div class="split-two-col">
+            <div class="panel-card">
+              <div class="panel-header compact">
+                <div>
+                  <h2 class="panel-title">Claim &amp; Signed Thumbnail</h2>
+                  <p class="panel-subtitle">Core C2PA claim metadata, CreativeWork author, and embedded signed preview</p>
+                </div>
+              </div>
+              <div id="c2pa-claim-panel"></div>
+            </div>
+
+            <div class="panel-card">
+              <div class="panel-header compact">
+                <div>
+                  <h2 class="panel-title">X.509 Certificate Chain</h2>
+                  <p class="panel-subtitle">Device &amp; issuing CA certificates embedded in the COSE_Sign1 header</p>
+                </div>
+              </div>
+              <div id="c2pa-certs-panel" class="c2pa-certs-stack"></div>
+            </div>
+          </div>
+
+          <!-- Row 3: Signed Assertions | File Data Hash & Exclusions -->
+          <div class="split-two-col">
+            <div class="panel-card">
+              <div class="panel-header compact">
+                <div>
+                  <h2 class="panel-title">Signed Assertions <span id="c2pa-assertions-count" class="count-badge">0</span></h2>
+                  <p class="panel-subtitle">Per-assertion SHA-256 verification and decoded JSON / CBOR payloads</p>
+                </div>
+              </div>
+              <div id="c2pa-assertions-panel" class="c2pa-assertions-stack"></div>
+            </div>
+
+            <div class="panel-card">
+              <div class="panel-header compact">
+                <div>
+                  <h2 class="panel-title">File Data Hash &amp; Exclusions</h2>
+                  <p class="panel-subtitle">Byte ranges excluded from the file-wide SHA-256 integrity hash (click offset to inspect)</p>
+                </div>
+              </div>
+              <div id="c2pa-exclusions-panel"></div>
+            </div>
+          </div>
+
+          <!-- Row 4: JUMBF Box Tree -->
+          <div class="panel-card">
+            <div class="panel-header compact">
+              <div>
+                <h2 class="panel-title">JUMBF Box Hierarchy (ISO 19566-5)</h2>
+                <p class="panel-subtitle">Complete nested box layout inside TIFF tag 0xCD41 — click any offset to jump to the Hex Inspector</p>
+              </div>
+            </div>
+            <div class="table-scroll">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Box Type &amp; Label</th>
+                    <th>JUMBF UUID Type</th>
+                    <th>File Offset</th>
+                    <th>Size</th>
+                  </tr>
+                </thead>
+                <tbody id="c2pa-jumbf-tbody"></tbody>
               </table>
             </div>
           </div>

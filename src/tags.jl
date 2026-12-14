@@ -270,6 +270,7 @@ const TIFF_TAGS = Dict{UInt16, String}(
     0xcd3a => "ReductionMatrix3",
     0xcd3b => "RGBTables",
     0xcd40 => "ProfileGainTableMap2",
+    0xcd41 => "C2PA",
     0xcd43 => "ColumnInterleaveFactor",
     0xcd44 => "ImageSequenceInfo",
     0xcd46 => "ImageStats",
@@ -718,6 +719,8 @@ function format_tag_value(id::UInt16, namespace::Symbol, type_id::UInt16, count:
         elseif id in (0xc740, 0xc741, 0xc74e)
             n = raw_value isa AbstractVector ? length(raw_value) : Int(count)
             return "<OpcodeList binary, $(n) bytes>"
+        elseif id == 0xcd41
+            return "<C2PA JUMBF Manifest Store, $(Int(count)) bytes>"
         elseif id in (0xc621, 0xc622, 0xc623, 0xc624, 0xc714, 0xc715) && raw_value isa AbstractVector{<:Real} && length(raw_value) == 9
             vals = [@sprintf("%.4f", Float64(v)) for v in raw_value]
             return "[$(vals[1]), $(vals[2]), $(vals[3]); $(vals[4]), $(vals[5]), $(vals[6]); $(vals[7]), $(vals[8]), $(vals[9])]"

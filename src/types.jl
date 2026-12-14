@@ -7,7 +7,7 @@
 
 Represents a contiguous 0-based byte range inside a DNG file.
 `category` is one of:
-`:header`, `:ifd`, `:tag_data`, `:xmp`, `:makernote`, `:preview_data`, `:raw_data`, `:opcode`, `:padding`.
+`:header`, `:ifd`, `:tag_data`, `:xmp`, `:makernote`, `:preview_data`, `:raw_data`, `:opcode`, `:c2pa`, `:padding`.
 """
 struct ByteSpan
     offset::Int64

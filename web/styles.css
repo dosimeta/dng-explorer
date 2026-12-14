@@ -148,9 +148,9 @@ html, body {
   display: flex;
   align-items: center;
   gap: 8px;
-  flex: 1;
-  min-width: 260px;
-  max-width: 640px;
+  flex: 1 1 320px;
+  min-width: 280px;
+  max-width: 600px;
 }
 
 .file-select-wrap {
@@ -183,30 +183,34 @@ html, body {
 
 .file-select-wrap select {
   flex: 1;
+  min-width: 0;
   border: none;
   background: transparent;
   color: var(--text-primary);
   font-family: var(--font-mono);
-  font-size: 12.5px;
+  font-size: 12px;
   padding: 6px 10px;
   outline: none;
   cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .topbar-meta {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   margin-left: auto;
   flex-wrap: wrap;
 }
 
 .meta-pill {
-  padding: 3px 9px;
+  padding: 3px 8px;
   border-radius: 999px;
   background: var(--bg-elevated);
   border: 1px solid var(--border);
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--text-secondary);
   white-space: nowrap;
 }
@@ -228,8 +232,8 @@ html, body {
 .tabbar {
   display: flex;
   align-items: center;
-  gap: 4px;
-  padding: 0 20px;
+  gap: 2px;
+  padding: 0 16px;
   background: var(--bg-panel);
   border-bottom: 1px solid var(--border);
   overflow-x: auto;
@@ -239,13 +243,13 @@ html, body {
   position: relative;
   display: inline-flex;
   align-items: center;
-  gap: 7px;
-  padding: 11px 14px;
+  gap: 6px;
+  padding: 10px 11px;
   background: transparent;
   border: none;
   color: var(--text-secondary);
   font-family: var(--font-sans);
-  font-size: 13px;
+  font-size: 12.5px;
   font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
@@ -1589,6 +1593,258 @@ input[type="range"] {
 
 .mono-banner strong {
   color: var(--text-primary);
+}
+
+/* ---------- Tab 7: C2PA Content Credentials ---------- */
+
+.meta-pill.c2pa-pill {
+  background: rgba(129, 140, 248, 0.18);
+  color: #a5b4fc;
+  border: 1px solid rgba(129, 140, 248, 0.45);
+  cursor: pointer;
+  font-weight: 600;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.meta-pill.c2pa-pill:hover {
+  background: rgba(129, 140, 248, 0.3);
+  border-color: rgba(165, 180, 252, 0.75);
+}
+
+.tab-presence-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #818cf8;
+  box-shadow: 0 0 6px rgba(129, 140, 248, 0.7);
+  margin-left: 2px;
+}
+
+.c2pa-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.c2pa-empty-card {
+  padding: 40px 24px;
+}
+
+.c2pa-empty-inner {
+  max-width: 540px;
+  margin: 0 auto;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
+.c2pa-empty-icon {
+  width: 44px;
+  height: 44px;
+  color: var(--text-muted);
+}
+
+.c2pa-banner {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 16px;
+  flex-wrap: wrap;
+  padding: 14px 16px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-panel);
+}
+
+.c2pa-banner.is-ok {
+  border-color: rgba(52, 211, 153, 0.4);
+  background: linear-gradient(90deg, rgba(52, 211, 153, 0.1) 0%, var(--bg-panel) 55%);
+}
+
+.c2pa-banner.is-fail {
+  border-color: rgba(239, 68, 68, 0.45);
+  background: linear-gradient(90deg, rgba(239, 68, 68, 0.12) 0%, var(--bg-panel) 55%);
+}
+
+.c2pa-banner-title {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 13.5px;
+}
+
+.c2pa-banner-note {
+  margin: 5px 0 0;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.c2pa-banner-meta {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 3px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.c2pa-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-family: var(--font-mono);
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.c2pa-badge.ok {
+  background: rgba(52, 211, 153, 0.18);
+  color: #6ee7b7;
+  border: 1px solid rgba(52, 211, 153, 0.4);
+}
+
+.c2pa-badge.fail {
+  background: rgba(239, 68, 68, 0.18);
+  color: #fca5a5;
+  border: 1px solid rgba(239, 68, 68, 0.45);
+}
+
+.c2pa-badge.neutral {
+  background: rgba(148, 163, 184, 0.15);
+  color: var(--text-secondary);
+  border: 1px solid rgba(148, 163, 184, 0.3);
+}
+
+.c2pa-verify-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+
+@media (max-width: 1100px) {
+  .c2pa-verify-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.c2pa-check-card.is-ok {
+  border-color: rgba(52, 211, 153, 0.25);
+}
+
+.c2pa-check-card.is-fail {
+  border-color: rgba(239, 68, 68, 0.4);
+}
+
+.c2pa-claim-layout {
+  display: grid;
+  grid-template-columns: 180px minmax(0, 1fr);
+  gap: 14px;
+  align-items: start;
+}
+
+@media (max-width: 900px) {
+  .c2pa-claim-layout {
+    grid-template-columns: 1fr;
+  }
+}
+
+.c2pa-thumb-box {
+  background: #0b0c0e;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.c2pa-thumb-box img {
+  display: block;
+  width: 100%;
+  height: auto;
+  cursor: zoom-in;
+}
+
+.c2pa-thumb-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 8px;
+  font-size: 10.5px;
+  color: var(--text-muted);
+  border-top: 1px solid var(--border);
+}
+
+.c2pa-certs-stack,
+.c2pa-assertions-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.c2pa-cert-card,
+.c2pa-assertion-card {
+  background: rgba(14, 16, 20, 0.6);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+}
+
+.c2pa-cert-head,
+.c2pa-assertion-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+
+.c2pa-cert-idx {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(129, 140, 248, 0.2);
+  color: #a5b4fc;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.c2pa-hash-line {
+  font-size: 11px;
+  margin-bottom: 8px;
+  word-break: break-all;
+}
+
+.c2pa-wrap {
+  word-break: break-all;
+  text-align: right;
+}
+
+.c2pa-mini-table {
+  max-height: 220px;
+}
+
+.c2pa-mini-table td:last-child {
+  text-align: left;
+  word-break: break-word;
+}
+
+.c2pa-box-type {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(129, 140, 248, 0.16);
+  color: #a5b4fc;
+  font-size: 11px;
+  font-weight: 700;
 }
 
 .probe-cell .p-ch {
