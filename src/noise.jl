@@ -159,6 +159,341 @@ function _fit_poisson_gaussian(bin_mu::Vector{Float64}, bin_var::Vector{Float64}
     return (sqrt(max(a, 0.0)), max(b, 0.0), r2)
 end
 
+@inline function _haar_tile_stats_mono(
+    raw_mat::Matrix{UInt16},
+    bl::Float64,
+    wl::Float64,
+    tr::Int,
+    tc::Int,
+    tile_px::Int,
+)
+    r0 = tr * tile_px + 1
+    c0 = tc * tile_px + 1
+    h, w = size(raw_mat)
+    r_last = r0 + tile_px - 1
+    c_last = c0 + tile_px - 1
+    if r_last > h || c_last > w
+        return (0.0, 0.0, 0.0, false)
+    end
+
+    n = tile_px * tile_px
+    sum_s = 0.0
+    sum_s2 = 0.0
+    clipped = 0
+    clip_hi = wl - 1.0
+    @inbounds for j in 0:(tile_px - 1)
+        cc = c0 + j
+        for i in 0:(tile_px - 1)
+            rr = r0 + i
+            dn = Float64(raw_mat[rr, cc])
+            if dn >= clip_hi
+                clipped += 1
+            end
+            s = dn - bl
+            sum_s += s
+            sum_s2 += s * s
+        end
+    end
+    if clipped > max(2, n ÷ 20)
+        return (sum_s / n, 0.0, 0.0, false)
+    end
+
+    mu = sum_s / n
+    var_raw = max(0.0, sum_s2 / n - mu * mu)
+
+    m = (tile_px - 1) * (tile_px - 1)
+    sum_d2 = 0.0
+    sum_abs_d = 0.0
+    @inbounds for j in 0:(tile_px - 2)
+        cc0 = c0 + j
+        cc1 = cc0 + 1
+        for i in 0:(tile_px - 2)
+            rr0 = r0 + i
+            rr1 = rr0 + 1
+            p00 = Float64(raw_mat[rr0, cc0])
+            p01 = Float64(raw_mat[rr0, cc1])
+            p10 = Float64(raw_mat[rr1, cc0])
+            p11 = Float64(raw_mat[rr1, cc1])
+            d = 0.5 * (p00 - p01 - p10 + p11)
+            sum_d2 += d * d
+            sum_abs_d += abs(d)
+        end
+    end
+    var_haar = sum_d2 / m
+    sigma_mad = (sum_abs_d / m) / 0.7978845608
+    var_robust = min(var_haar, 1.35 * sigma_mad * sigma_mad)
+
+    return (mu, var_robust, var_raw, true)
+end
+
+function _analyze_mono_tiles!(
+    tile_mu::Matrix{Float32},
+    tile_var::Matrix{Float32},
+    tile_valid::Matrix{Bool},
+    raw_mat::Matrix{UInt16},
+    bl::Float64,
+    wl::Float64,
+    tile_px::Int,
+)
+    nt_r, nt_c = size(tile_mu)
+    Threads.@threads for tc in 0:(nt_c - 1)
+        @inbounds for tr in 0:(nt_r - 1)
+            mu, v_haar, _, ok = _haar_tile_stats_mono(raw_mat, bl, wl, tr, tc, tile_px)
+            tile_mu[tr + 1, tc + 1] = Float32(mu)
+            tile_var[tr + 1, tc + 1] = Float32(v_haar)
+            tile_valid[tr + 1, tc + 1] = ok
+        end
+    end
+    return nothing
+end
+
+function _detect_outliers_and_banding_mono(
+    raw_mat::Matrix{UInt16},
+    calib::ColorCalibration,
+    bl::Float64,
+    wl::Float64,
+)
+    h, w = size(raw_mat)
+    crop_x0, crop_y0, crop_w, crop_h, _ = _compute_stage1_crop(w, h, calib, true)
+
+    hot_thresh = max(800.0, 0.25 * (wl - bl))
+    nchunks = min(max(Threads.nthreads(), 1), max(crop_w ÷ 4, 1))
+    hot_counts = zeros(Int, nchunks)
+    dead_counts = zeros(Int, nchunks)
+    top_hot = [Vector{Tuple{Float64, Int, Int, String, Int}}() for _ in 1:nchunks]
+
+    c_min = max(2, crop_x0 + 2)
+    c_max = min(w - 1, crop_x0 + crop_w - 1)
+    r_min = max(2, crop_y0 + 2)
+    r_max = min(h - 1, crop_y0 + crop_h - 1)
+
+    if c_max >= c_min && r_max >= r_min
+        span_c = c_max - c_min + 1
+        Threads.@threads for chunk in 1:nchunks
+            cs = c_min + div((chunk - 1) * span_c, nchunks)
+            ce = c_min + div(chunk * span_c, nchunks) - 1
+            hc = 0
+            dc = 0
+            th = top_hot[chunk]
+            @inbounds for c in cs:ce
+                for r in r_min:r_max
+                    val = Float64(raw_mat[r, c])
+                    n1 = Float64(raw_mat[r - 1, c])
+                    n2 = Float64(raw_mat[r + 1, c])
+                    n3 = Float64(raw_mat[r, c - 1])
+                    n4 = Float64(raw_mat[r, c + 1])
+                    nmax = max(max(n1, n2), max(n3, n4))
+                    nmin = min(min(n1, n2), min(n3, n4))
+                    diff_hot = val - nmax
+                    if diff_hot > hot_thresh && (nmax - nmin) < 0.35 * diff_hot
+                        hc += 1
+                        if length(th) < 12 || diff_hot > th[end][1]
+                            push!(th, (diff_hot, c - 1, r - 1, "Mono", Int(raw_mat[r, c])))
+                            sort!(th; by = x -> -x[1])
+                            if length(th) > 12
+                                resize!(th, 12)
+                            end
+                        end
+                    elseif val <= 1.0 && nmin > max(bl + 200.0, 400.0) && (nmax - nmin) < 0.35 * nmin
+                        dc += 1
+                    end
+                end
+            end
+            hot_counts[chunk] = hc
+            dead_counts[chunk] = dc
+        end
+    end
+
+    total_hot = sum(hot_counts)
+    total_dead = sum(dead_counts)
+    all_top_hot = Tuple{Float64, Int, Int, String, Int}[]
+    for th in top_hot
+        append!(all_top_hot, th)
+    end
+    sort!(all_top_hot; by = x -> -x[1])
+    if length(all_top_hot) > 12
+        resize!(all_top_hot, 12)
+    end
+
+    # Full-resolution row and column fixed-pattern banding
+    col_step = max(1, w ÷ 256)
+    row_step = max(1, h ÷ 256)
+
+    row_meds = Float64[]
+    sizehint!(row_meds, h)
+    buf_r = Float64[]
+    @inbounds for r in 1:h
+        empty!(buf_r)
+        for c in 1:col_step:w
+            push!(buf_r, Float64(raw_mat[r, c]))
+        end
+        isempty(buf_r) || push!(row_meds, median(buf_r))
+    end
+
+    col_meds = Float64[]
+    sizehint!(col_meds, w)
+    buf_c = Float64[]
+    @inbounds for c in 1:w
+        empty!(buf_c)
+        for r in 1:row_step:h
+            push!(buf_c, Float64(raw_mat[r, c]))
+        end
+        isempty(buf_c) || push!(col_meds, median(buf_c))
+    end
+
+    row_hp = length(row_meds) >= 5 ? [abs(row_meds[i] - 0.5 * (row_meds[i - 1] + row_meds[i + 1])) for i in 2:(length(row_meds) - 1)] : Float64[]
+    col_hp = length(col_meds) >= 5 ? [abs(col_meds[i] - 0.5 * (col_meds[i - 1] + col_meds[i + 1])) for i in 2:(length(col_meds) - 1)] : Float64[]
+    row_banding_dn = isempty(row_hp) ? 0.0 : (median(row_hp) / 0.67448975) * sqrt(2.0 / 3.0)
+    col_banding_dn = isempty(col_hp) ? 0.0 : (median(col_hp) / 0.67448975) * sqrt(2.0 / 3.0)
+
+    return (
+        hot_pixel_count = total_hot,
+        dead_pixel_count = total_dead,
+        hot_threshold_dn = hot_thresh,
+        top_hot_pixels = [
+            Dict{String, Any}(
+                "x" => x, "y" => y, "channel" => ch, "raw_dn" => dn, "excess_dn" => round(diff, digits=1)
+            )
+            for (diff, x, y, ch, dn) in all_top_hot
+        ],
+        row_banding_dn = row_banding_dn,
+        col_banding_dn = col_banding_dn,
+    )
+end
+
+function _analyze_noise_mono(
+    raw::RawSensorData,
+    calib::ColorCalibration,
+    tile_sub::Int,
+    t0::UInt64,
+)::Dict{String, Any}
+    raw_mat = raw.raw
+    h, w = size(raw_mat)
+    wl = _effective_white_level(raw, calib)
+    bl = isempty(calib.black_level) ? 0.0 : (sum(calib.black_level) / length(calib.black_level))
+    max_sig = max(wl - bl, 1.0)
+
+    tile_px = max(8, tile_sub * 2)
+    nt_r = max(1, h ÷ tile_px)
+    nt_c = max(1, w ÷ tile_px)
+
+    t_mu = Matrix{Float32}(undef, nt_r, nt_c)
+    t_var = Matrix{Float32}(undef, nt_r, nt_c)
+    t_ok = Matrix{Bool}(undef, nt_r, nt_c)
+    _analyze_mono_tiles!(t_mu, t_var, t_ok, raw_mat, bl, wl, tile_px)
+
+    nbins = 24
+    log_min = 0.0
+    log_max = log10(max_sig)
+    bins_mu = [Float64[] for _ in 1:nbins]
+    bins_var = [Float64[] for _ in 1:nbins]
+    total_valid_tiles = 0
+
+    @inbounds for j in 1:nt_c, i in 1:nt_r
+        t_ok[i, j] || continue
+        mu = Float64(t_mu[i, j])
+        vr = Float64(t_var[i, j])
+        (mu >= 1.0 && vr >= 0.0 && isfinite(mu) && isfinite(vr)) || continue
+        total_valid_tiles += 1
+        b = clamp(floor(Int, ((log10(mu) - log_min) / max(log_max - log_min, 1e-6)) * nbins) + 1, 1, nbins)
+        push!(bins_mu[b], mu)
+        push!(bins_var[b], vr)
+    end
+
+    ptc_points = Vector{Dict{String, Any}}()
+    fit_mu = Float64[]
+    fit_var = Float64[]
+    fit_w = Float64[]
+
+    for b in 1:nbins
+        cnt = length(bins_var[b])
+        cnt >= 4 || continue
+        perm = sortperm(bins_var[b])
+        q_end = max(3, round(Int, 0.25 * cnt))
+        q_idx = perm[1:min(q_end, cnt)]
+        q_mu = median([bins_mu[b][idx] for idx in q_idx])
+        q_var = median([bins_var[b][idx] for idx in q_idx])
+        q_std = sqrt(max(q_var, 0.0))
+        snr_lin = q_std > 1e-6 ? q_mu / q_std : 0.0
+        snr_db = snr_lin > 1e-6 ? 20.0 * log10(snr_lin) : -20.0
+        ev_below_clip = log2(max(q_mu, 0.5) / max_sig)
+
+        push!(ptc_points, Dict{String, Any}(
+            "signal_dn" => round(q_mu, digits=2),
+            "noise_std_dn" => round(q_std, digits=3),
+            "noise_var" => round(q_var, digits=3),
+            "snr_db" => round(snr_db, digits=2),
+            "snr_linear" => round(snr_lin, digits=2),
+            "ev_below_clip" => round(ev_below_clip, digits=2),
+            "tile_count" => cnt,
+        ))
+        push!(fit_mu, q_mu)
+        push!(fit_var, q_var)
+        push!(fit_w, sqrt(Float64(cnt)) / max(q_mu, 10.0))
+    end
+
+    read_noise_dn, gain_dn_per_e, fit_r2 = _fit_poisson_gaussian(fit_mu, fit_var, fit_w)
+    lowest_bin_std = isempty(ptc_points) ? 0.0 : Float64(ptc_points[1]["noise_std_dn"])
+    eff_read_noise = read_noise_dn > 0.05 ? read_noise_dn : lowest_bin_std
+    dr_ev = eff_read_noise > 1e-4 ? log2(max_sig / eff_read_noise) : 0.0
+    fwc_e = gain_dn_per_e > 1e-6 ? max_sig / gain_dn_per_e : 0.0
+    e_per_dn = gain_dn_per_e > 1e-6 ? 1.0 / gain_dn_per_e : 0.0
+    read_noise_e = gain_dn_per_e > 1e-6 ? eff_read_noise / gain_dn_per_e : 0.0
+
+    snr_shadow = _eval_model_snr_db(0.02 * max_sig, eff_read_noise, gain_dn_per_e)
+    snr_midtone = _eval_model_snr_db(0.18 * max_sig, eff_read_noise, gain_dn_per_e)
+    snr_highlight = _eval_model_snr_db(0.65 * max_sig, eff_read_noise, gain_dn_per_e)
+
+    mono_ch = Dict{String, Any}(
+        "name" => "Mono",
+        "black_level" => bl,
+        "white_level" => wl,
+        "valid_tiles" => total_valid_tiles,
+        "read_noise_dn" => round(eff_read_noise, digits=3),
+        "read_noise_e" => round(read_noise_e, digits=2),
+        "gain_dn_per_e" => round(gain_dn_per_e, digits=5),
+        "e_per_dn" => round(e_per_dn, digits=3),
+        "full_well_e" => round(fwc_e, digits=0),
+        "dynamic_range_ev" => round(dr_ev, digits=2),
+        "fit_r2" => round(fit_r2, digits=4),
+        "snr_shadow_db" => round(snr_shadow, digits=2),
+        "snr_midtone_db" => round(snr_midtone, digits=2),
+        "snr_highlight_db" => round(snr_highlight, digits=2),
+        "ptc_points" => ptc_points,
+    )
+
+    presets = _find_quiet_presets(t_mu, t_var, t_ok, max_sig, tile_px, w, h)
+    diag = _detect_outliers_and_banding_mono(raw_mat, calib, bl, wl)
+    elapsed_ms = (time_ns() - t0) / 1.0e6
+
+    return Dict{String, Any}(
+        "width" => w,
+        "height" => h,
+        "is_monochrome" => true,
+        "cfa_string" => "Mono",
+        "bits_per_sample" => calib.bits_per_sample,
+        "white_level" => wl,
+        "tile_sensor_px" => tile_px,
+        "grid_rows" => nt_r,
+        "grid_cols" => nt_c,
+        "analysis_ms" => round(elapsed_ms, digits=1),
+        "channels" => [mono_ch],
+        "banding" => Dict{String, Any}(
+            "row_banding_dn" => round(diag.row_banding_dn, digits=3),
+            "col_banding_dn" => round(diag.col_banding_dn, digits=3),
+            "ratio_row_to_col" => diag.col_banding_dn > 1e-4 ? round(diag.row_banding_dn / diag.col_banding_dn, digits=2) : 1.0,
+        ),
+        "green_balance" => nothing,
+        "outliers" => Dict{String, Any}(
+            "hot_pixel_count" => diag.hot_pixel_count,
+            "dead_pixel_count" => diag.dead_pixel_count,
+            "hot_threshold_dn" => round(diag.hot_threshold_dn, digits=1),
+            "top_hot_pixels" => diag.top_hot_pixels,
+        ),
+        "presets" => presets,
+    )
+end
+
 function _analyze_channel_tiles!(
     tile_mu::Matrix{Float32},
     tile_var::Matrix{Float32},
@@ -358,6 +693,9 @@ function analyze_noise(
     tile_sub::Int=16,
 )::Dict{String, Any}
     t0 = time_ns()
+    if raw.is_monochrome || calib.is_monochrome
+        return _analyze_noise_mono(raw, calib, tile_sub, t0)
+    end
     raw_mat = raw.raw
     h, w = size(raw_mat)
     pat = raw.cfa_pattern
@@ -502,6 +840,7 @@ function analyze_noise(
     return Dict{String, Any}(
         "width" => w,
         "height" => h,
+        "is_monochrome" => false,
         "cfa_string" => raw.cfa_string,
         "bits_per_sample" => calib.bits_per_sample,
         "white_level" => wl,
@@ -638,17 +977,29 @@ function render_noise_map(
     metric in (:sigma, :snr, :signal) || throw(ArgumentError("Unsupported noise map metric: $(metric)"))
     raw_mat = raw.raw
     h, w = size(raw_mat)
-    _, ch_to_phase, _ = _cfa_phase_maps(raw.cfa_pattern)
-    g1_rp, g1_cp = ch_to_phase[2]
     wl = _effective_white_level(raw, calib)
-    bl = _phase_black_level(calib.black_level, g1_rp, g1_cp)
 
-    nt_r = max(1, (h ÷ 2) ÷ tile_sub)
-    nt_c = max(1, (w ÷ 2) ÷ tile_sub)
-    t_mu = Matrix{Float32}(undef, nt_r, nt_c)
-    t_var = Matrix{Float32}(undef, nt_r, nt_c)
-    t_ok = Matrix{Bool}(undef, nt_r, nt_c)
-    _analyze_channel_tiles!(t_mu, t_var, t_ok, raw_mat, bl, wl, g1_rp - 1, g1_cp - 1, tile_sub)
+    if raw.is_monochrome || calib.is_monochrome
+        bl = isempty(calib.black_level) ? 0.0 : (sum(calib.black_level) / length(calib.black_level))
+        tile_px = max(8, tile_sub * 2)
+        nt_r = max(1, h ÷ tile_px)
+        nt_c = max(1, w ÷ tile_px)
+        t_mu = Matrix{Float32}(undef, nt_r, nt_c)
+        t_var = Matrix{Float32}(undef, nt_r, nt_c)
+        t_ok = Matrix{Bool}(undef, nt_r, nt_c)
+        _analyze_mono_tiles!(t_mu, t_var, t_ok, raw_mat, bl, wl, tile_px)
+    else
+        _, ch_to_phase, _ = _cfa_phase_maps(raw.cfa_pattern)
+        g1_rp, g1_cp = ch_to_phase[2]
+        bl = _phase_black_level(calib.black_level, g1_rp, g1_cp)
+
+        nt_r = max(1, (h ÷ 2) ÷ tile_sub)
+        nt_c = max(1, (w ÷ 2) ÷ tile_sub)
+        t_mu = Matrix{Float32}(undef, nt_r, nt_c)
+        t_var = Matrix{Float32}(undef, nt_r, nt_c)
+        t_ok = Matrix{Bool}(undef, nt_r, nt_c)
+        _analyze_channel_tiles!(t_mu, t_var, t_ok, raw_mat, bl, wl, g1_rp - 1, g1_cp - 1, tile_sub)
+    end
 
     # Compute scalar metric per tile
     vals = Matrix{Float32}(undef, nt_r, nt_c)
@@ -723,6 +1074,88 @@ function analyze_noise_patch(
     ph = min(sz, h - y0) & ~1
     pw = max(4, pw)
     ph = max(4, ph)
+
+    if raw.is_monochrome || calib.is_monochrome
+        bl = isempty(calib.black_level) ? 0.0 : (sum(calib.black_level) / length(calib.black_level))
+        sub = Matrix{Float64}(undef, ph, pw)
+        mn = Inf; mx = -Inf
+        sum_s = 0.0; sum_s2 = 0.0
+        @inbounds for j in 1:pw
+            sc = x0 + j
+            for i in 1:ph
+                sr = y0 + i
+                dn = Float64(raw_mat[sr, sc])
+                mn = min(mn, dn); mx = max(mx, dn)
+                s = dn - bl
+                sub[i, j] = s
+                sum_s += s
+                sum_s2 += s * s
+            end
+        end
+        n = ph * pw
+        mu = sum_s / n
+        std_raw = sqrt(max(0.0, sum_s2 / n - mu * mu))
+
+        sum_d2 = 0.0
+        m = max(1, (ph - 1) * (pw - 1))
+        @inbounds for j in 1:(pw - 1), i in 1:(ph - 1)
+            d = 0.5 * (sub[i, j] - sub[i, j + 1] - sub[i + 1, j] + sub[i + 1, j + 1])
+            sum_d2 += d * d
+        end
+        std_haar = sqrt(max(0.0, sum_d2 / m))
+        snr_lin = std_haar > 1e-6 ? max(mu, 0.0) / std_haar : 0.0
+        snr_db = snr_lin > 1e-6 ? 20.0 * log10(snr_lin) : -20.0
+
+        res_vals = Matrix{Float32}(undef, ph, pw)
+        abs_res_list = Vector{Float32}(undef, ph * pw)
+        idx_res = 0
+        @inbounds for j in 1:pw, i in 1:ph
+            im1 = max(1, i - 1); ip1 = min(ph, i + 1)
+            jm1 = max(1, j - 1); jp1 = min(pw, j + 1)
+            nbr_mean = 0.25 * (sub[im1, j] + sub[ip1, j] + sub[i, jm1] + sub[i, jp1])
+            diff = Float32(sub[i, j] - nbr_mean)
+            res_vals[i, j] = diff
+            idx_res += 1
+            abs_res_list[idx_res] = abs(diff)
+        end
+
+        sort!(abs_res_list)
+        p95 = isempty(abs_res_list) ? 1.0f0 : max(abs_res_list[max(1, round(Int, 0.95 * length(abs_res_list)))], 1.0f0)
+        scale = 115.0f0 / p95
+
+        res_rgb = Array{UInt8, 3}(undef, ph, pw, 3)
+        @inbounds for c in 1:pw, r in 1:ph
+            g = round(UInt8, clamp(128.0f0 + res_vals[r, c] * scale, 0.0f0, 255.0f0))
+            res_rgb[r, c, 1] = g
+            res_rgb[r, c, 2] = g
+            res_rgb[r, c, 3] = g
+        end
+
+        mono_ch = Dict{String, Any}(
+            "name" => "Mono",
+            "mean_signal_dn" => round(mu, digits=2),
+            "raw_std_dn" => round(std_raw, digits=3),
+            "noise_std_dn" => round(std_haar, digits=3),
+            "snr_db" => round(snr_db, digits=2),
+            "snr_linear" => round(snr_lin, digits=2),
+            "min_dn" => round(Int, mn),
+            "max_dn" => round(Int, mx),
+            "black_level" => bl,
+        )
+        res_data_url = "data:image/png;base64," * base64encode(encode_png_bytes(res_rgb))
+        return Dict{String, Any}(
+            "x" => x0,
+            "y" => y0,
+            "center_x" => x0 + pw ÷ 2,
+            "center_y" => y0 + ph ÷ 2,
+            "width" => pw,
+            "height" => ph,
+            "is_monochrome" => true,
+            "residual_scale_dn" => round(Float64(p95), digits=2),
+            "residual_data_url" => res_data_url,
+            "channels" => [mono_ch],
+        )
+    end
 
     pat = raw.cfa_pattern
     _, ch_to_phase, _ = _cfa_phase_maps(pat)
@@ -829,6 +1262,7 @@ function analyze_noise_patch(
         "center_y" => y0 + ph ÷ 2,
         "width" => pw,
         "height" => ph,
+        "is_monochrome" => false,
         "residual_scale_dn" => round(Float64(p95), digits=2),
         "residual_data_url" => res_data_url,
         "channels" => channels,

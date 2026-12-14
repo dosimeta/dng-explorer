@@ -230,6 +230,64 @@ function _warp_rgb_image(
     return out
 end
 
+function _warp_mono_image(
+    src::Matrix{Float32},
+    warps::Vector{_WarpOpcode},
+    src_rx0::Float64,
+    src_ry0::Float64,
+    src_rw::Float64,
+    src_rh::Float64,
+    dst_rx0::Float64,
+    dst_ry0::Float64,
+    dst_rw::Float64,
+    dst_rh::Float64,
+    out_h::Int,
+    out_w::Int,
+    sensor_w::Int,
+    sensor_h::Int,
+)::Matrix{Float32}
+    sh, sw = size(src)
+    out = Matrix{Float32}(undef, out_h, out_w)
+    sw_f = Float64(sensor_w)
+    sh_f = Float64(sensor_h)
+    dst_step_x = dst_rw / Float64(out_w)
+    dst_step_y = dst_rh / Float64(out_h)
+    src_inv_step_x = Float64(sw) / src_rw
+    src_inv_step_y = Float64(sh) / src_rh
+    max_fx = Float64(sw)
+    max_fy = Float64(sh)
+
+    Threads.@threads for ox in 1:out_w
+        xd = dst_rx0 + (Float64(ox) - 0.5) * dst_step_x
+        @inbounds for oy in 1:out_h
+            yd = dst_ry0 + (Float64(oy) - 0.5) * dst_step_y
+            xs, ys = _eval_warp_chain(warps, 1, xd, yd, sw_f, sh_f)
+            fx_s = (xs - src_rx0) * src_inv_step_x + 0.5
+            fy_s = (ys - src_ry0) * src_inv_step_y + 0.5
+            if fx_s < 0.5 || fx_s > max_fx + 0.5 || fy_s < 0.5 || fy_s > max_fy + 0.5
+                out[oy, ox] = 0.0f0
+            else
+                cx_s = clamp(fx_s, 1.0, max_fx)
+                cy_s = clamp(fy_s, 1.0, max_fy)
+                x0 = floor(Int, cx_s)
+                y0 = floor(Int, cy_s)
+                x1 = min(x0 + 1, sw)
+                y1 = min(y0 + 1, sh)
+                tx = Float32(cx_s - x0)
+                ty = Float32(cy_s - y0)
+                v00 = src[y0, x0]
+                v10 = src[y0, x1]
+                v01 = src[y1, x0]
+                v11 = src[y1, x1]
+                top = v00 + tx * (v10 - v00)
+                bot = v01 + tx * (v11 - v01)
+                out[oy, ox] = top + ty * (bot - top)
+            end
+        end
+    end
+    return out
+end
+
 function _warp_source_bbox(
     warps::Vector{_WarpOpcode},
     sx0::Int,

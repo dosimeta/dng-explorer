@@ -9,6 +9,7 @@ const CHANNEL_COLORS = {
   G1: "#4ade80",
   G2: "#2dd4bf",
   B: "#60a5fa",
+  Mono: "#e5e7eb",
 };
 
 const noiseState = {
@@ -19,7 +20,7 @@ const noiseState = {
   patchSize: 64,
   patchX: 0,
   patchY: 0,
-  visible: { R: true, G1: true, G2: true, B: true },
+  visible: { R: true, G1: true, G2: true, B: true, Mono: true },
   patchToken: 0,
 };
 
@@ -40,42 +41,56 @@ function setupHiDpiCanvas(canvas) {
 function renderSummaryCards(data) {
   const el = document.getElementById("noise-summary-cards");
   if (!el) return;
-  const g1 = (data.channels || []).find((c) => c.name === "G1") || data.channels?.[0] || {};
+  const isMono = Boolean(data.is_monochrome);
+  const primary = isMono
+    ? (data.channels || []).find((c) => c.name === "Mono") || data.channels?.[0] || {}
+    : (data.channels || []).find((c) => c.name === "G1") || data.channels?.[0] || {};
+  const chTag = isMono ? "Mono" : "G1";
   const bnd = data.banding || {};
-  const gb = data.green_balance || {};
+  const gb = data.green_balance;
   const out = data.outliers || {};
+
+  const balanceCard =
+    isMono || !gb
+      ? {
+          label: "Sensor Architecture",
+          value: "Monochrome",
+          sub: `No Bayer CFA · Full 1:1 stride Haar PTC (${data.tile_sensor_px ?? 32}px tiles)`,
+          accent: "",
+        }
+      : {
+          label: "G1 / G2 Green Balance",
+          value: `${Number(gb.g1_g2_diff_pct ?? 0) >= 0 ? "+" : ""}${Number(gb.g1_g2_diff_pct ?? 0).toFixed(3)}%`,
+          sub: `Mean Δ ${Number(gb.g1_g2_mean_diff_dn ?? 0).toFixed(2)} DN · RMS ${Number(gb.g1_g2_rms_diff_dn ?? 0).toFixed(1)} DN`,
+          accent: "",
+        };
 
   const cards = [
     {
-      label: "Est. Read Noise (G1)",
-      value: `${Number(g1.read_noise_dn ?? 0).toFixed(2)} DN`,
-      sub: g1.read_noise_e > 0 ? `≈ ${Number(g1.read_noise_e).toFixed(1)} e⁻ · R² ${Number(g1.fit_r2 ?? 0).toFixed(3)}` : "Poisson–Gaussian intercept",
+      label: `Est. Read Noise (${chTag})`,
+      value: `${Number(primary.read_noise_dn ?? 0).toFixed(2)} DN`,
+      sub: primary.read_noise_e > 0 ? `≈ ${Number(primary.read_noise_e).toFixed(1)} e⁻ · R² ${Number(primary.fit_r2 ?? 0).toFixed(3)}` : "Poisson–Gaussian intercept",
       accent: "cyan",
     },
     {
       label: "Est. Dynamic Range",
-      value: `${Number(g1.dynamic_range_ev ?? 0).toFixed(2)} EV`,
+      value: `${Number(primary.dynamic_range_ev ?? 0).toFixed(2)} EV`,
       sub: `log₂((White − Black) / σ_read) · ${data.bits_per_sample}-bit`,
       accent: "accent",
     },
     {
-      label: "Gain & Full-Well (G1)",
-      value: g1.full_well_e > 0 ? `${formatNumber(Math.round(g1.full_well_e))} e⁻` : "—",
-      sub: g1.gain_dn_per_e > 0 ? `${Number(g1.gain_dn_per_e).toFixed(4)} DN/e⁻ (${Number(g1.e_per_dn).toFixed(2)} e⁻/DN)` : "Insufficient signal spread",
+      label: `Gain & Full-Well (${chTag})`,
+      value: primary.full_well_e > 0 ? `${formatNumber(Math.round(primary.full_well_e))} e⁻` : "—",
+      sub: primary.gain_dn_per_e > 0 ? `${Number(primary.gain_dn_per_e).toFixed(4)} DN/e⁻ (${Number(primary.e_per_dn).toFixed(2)} e⁻/DN)` : "Insufficient signal spread",
       accent: "",
     },
     {
       label: "Midtone SNR (18%)",
-      value: `${Number(g1.snr_midtone_db ?? 0).toFixed(1)} dB`,
-      sub: `Shad: ${Number(g1.snr_shadow_db ?? 0).toFixed(1)} dB · Hi: ${Number(g1.snr_highlight_db ?? 0).toFixed(1)} dB`,
+      value: `${Number(primary.snr_midtone_db ?? 0).toFixed(1)} dB`,
+      sub: `Shad: ${Number(primary.snr_shadow_db ?? 0).toFixed(1)} dB · Hi: ${Number(primary.snr_highlight_db ?? 0).toFixed(1)} dB`,
       accent: "green",
     },
-    {
-      label: "G1 / G2 Green Balance",
-      value: `${Number(gb.g1_g2_diff_pct ?? 0) >= 0 ? "+" : ""}${Number(gb.g1_g2_diff_pct ?? 0).toFixed(3)}%`,
-      sub: `Mean Δ ${Number(gb.g1_g2_mean_diff_dn ?? 0).toFixed(2)} DN · RMS ${Number(gb.g1_g2_rms_diff_dn ?? 0).toFixed(1)} DN`,
-      accent: "",
-    },
+    balanceCard,
     {
       label: "Banding & Hot Pixels",
       value: `${formatNumber(out.hot_pixel_count ?? 0)} hot · ${formatNumber(out.dead_pixel_count ?? 0)} dead`,
@@ -556,6 +571,8 @@ export async function loadNoiseTab(fileId, fileCache) {
   }
 
   noiseState.data = fileCache.noiseData;
+  const ptcChEl = document.getElementById("noise-ptc-channels");
+  if (ptcChEl) ptcChEl.classList.toggle("hidden", Boolean(noiseState.data.is_monochrome));
   document.getElementById("noise-analysis-ms").textContent =
     `Analyzed in ${Number(noiseState.data.analysis_ms ?? 0).toFixed(1)} ms`;
 

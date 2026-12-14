@@ -278,9 +278,20 @@ function extract_calibration(doc::DngDocument)::ColorCalibration
         "1.0.0.0"
     end
 
-    # CFA pattern (TL, TR, BL, BR)
+    # PhotometricInterpretation (32803 = CFA, 34892 = LinearRaw, 1 = BlackIsZero) & SamplesPerPixel
+    photo_tag = _find_tag_any(sensor_nodes, 0x0106)
+    photometric = (photo_tag !== nothing && photo_tag.raw_value isa Integer) ? Int(photo_tag.raw_value) : 32803
+    spp_tag = _find_tag_any(sensor_nodes, 0x0115)
+    samples_per_pixel = (spp_tag !== nothing && spp_tag.raw_value isa Integer) ? Int(spp_tag.raw_value) : 1
+
+    # CFA pattern (TL, TR, BL, BR) & Monochrome detection
     cfa_tag = _find_tag_any(sensor_nodes, 0x828e)
-    cfa_pattern = if cfa_tag !== nothing && cfa_tag.raw_value isa AbstractVector{<:Integer} && length(cfa_tag.raw_value) >= 4
+    has_cfa_tag = (cfa_tag !== nothing && cfa_tag.raw_value isa AbstractVector{<:Integer} && length(cfa_tag.raw_value) >= 4)
+    is_monochrome = (photometric == 34892 || photometric == 1) && samples_per_pixel == 1 && !has_cfa_tag
+
+    cfa_pattern = if is_monochrome
+        (0x00, 0x00, 0x00, 0x00)
+    elseif has_cfa_tag
         (
             UInt8(cfa_tag.raw_value[1]),
             UInt8(cfa_tag.raw_value[2]),
@@ -290,7 +301,7 @@ function extract_calibration(doc::DngDocument)::ColorCalibration
     else
         (0x00, 0x01, 0x01, 0x02) # default RGGB
     end
-    cfa_string = cfa_pattern_string(cfa_pattern)
+    cfa_string = is_monochrome ? "Mono" : cfa_pattern_string(cfa_pattern)
 
     # Bits per sample
     bps_tag = _find_tag_any(sensor_nodes, 0x0102)
@@ -422,13 +433,13 @@ function extract_calibration(doc::DngDocument)::ColorCalibration
     has_dual_cm = (color_matrix1 !== nothing && color_matrix2 !== nothing && illuminant2 != 0 && abs(illuminant1_cct - illuminant2_cct) > 1.0)
 
     # Solve AsShotNeutral, estimated_cct, estimated_tint, interp_weight
-    estimated_cct = 5500.0
+    estimated_cct = is_monochrome ? 0.0 : 5500.0
     estimated_tint = 0.0
     interp_weight = 0.0
     as_shot_neutral = (1.0, 1.0, 1.0)
     scene_white_xyz = copy(_XYZ_D50)
 
-    if asn_vals !== nothing && length(asn_vals) >= 3
+    if !is_monochrome && asn_vals !== nothing && length(asn_vals) >= 3
         as_shot_neutral = (max(asn_vals[1], 1e-6), max(asn_vals[2], 1e-6), max(asn_vals[3], 1e-6))
         asn_vec = [as_shot_neutral[1], as_shot_neutral[2], as_shot_neutral[3]]
 
@@ -479,7 +490,7 @@ function extract_calibration(doc::DngDocument)::ColorCalibration
                 end
             end
         end
-    elseif as_shot_xy_vals !== nothing && length(as_shot_xy_vals) >= 2
+    elseif !is_monochrome && as_shot_xy_vals !== nothing && length(as_shot_xy_vals) >= 2
         x, y = as_shot_xy_vals[1], as_shot_xy_vals[2]
         estimated_cct, estimated_tint = _xy_to_cct_duv(x, y)
         interp_weight = has_dual_cm ? _interp_weight_from_cct(estimated_cct, illuminant1_cct, illuminant2_cct) : 0.0
@@ -512,7 +523,9 @@ function extract_calibration(doc::DngDocument)::ColorCalibration
     # Compute white-balanced CameraRGB -> XYZ_D50 per DNG Spec Ch. 6
     # White-balanced camera RGB satisfies rgb_raw = Diagonal(as_shot_neutral) * rgb_wb (up to scalar),
     # so neutral white in rgb_wb is [1, 1, 1] and maps to _XYZ_D50.
-    camera_to_xyz_d50 = if forward_matrix1 !== nothing
+    camera_to_xyz_d50 = if is_monochrome
+        _bradford_adapt(_XYZ_D65, _XYZ_D50) * _safe_inv(_XYZ_D65_TO_SRGB)
+    elseif forward_matrix1 !== nothing
         fm = (forward_matrix2 !== nothing && illuminant2 != 0) ?
              ((1.0 - w) .* forward_matrix1 .+ w .* forward_matrix2) :
              forward_matrix1
@@ -553,13 +566,16 @@ function extract_calibration(doc::DngDocument)::ColorCalibration
     M_d50_to_d65 = _bradford_adapt(_XYZ_D50, _XYZ_D65)
     cam_to_xyz_d65 = M_d50_to_d65 * camera_to_xyz_d50
 
-    camera_to_srgb = _row_normalize(_XYZ_D65_TO_SRGB * cam_to_xyz_d65)
-    camera_to_p3 = _row_normalize(_XYZ_D65_TO_P3 * cam_to_xyz_d65)
+    camera_to_srgb = is_monochrome ? Matrix{Float64}(I, 3, 3) : _row_normalize(_XYZ_D65_TO_SRGB * cam_to_xyz_d65)
+    camera_to_p3 = is_monochrome ? Matrix{Float64}(I, 3, 3) : _row_normalize(_XYZ_D65_TO_P3 * cam_to_xyz_d65)
 
     return ColorCalibration(
         camera_model,
         profile_name,
         dng_version,
+        is_monochrome,
+        photometric,
+        samples_per_pixel,
         cfa_pattern,
         cfa_string,
         bits_per_sample,

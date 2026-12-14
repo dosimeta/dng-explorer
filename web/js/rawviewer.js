@@ -7,6 +7,7 @@ const rawState = {
   initialized: false,
   fileId: null,
   stats: null,
+  isMonochrome: false,
   mode: "bayer_color",
   stretch: "auto",
   showCfaGrid: true,
@@ -47,6 +48,7 @@ const rawState = {
 };
 
 function cfaLabelAt(sx, sy) {
+  if (rawState.isMonochrome) return "Mono";
   const pat = rawState.stats?.cfa_pattern || [0, 1, 1, 2];
   const r = ((sy % 2) + 2) % 2;
   const c = ((sx % 2) + 2) % 2;
@@ -126,7 +128,42 @@ function updateZoomReadout() {
 }
 
 function isRawWarpActive() {
-  return Boolean(rawState.applyWarp && rawState.hasWarp && rawState.mode !== "bayer_color");
+  return Boolean(rawState.applyWarp && rawState.hasWarp && (rawState.isMonochrome || rawState.mode !== "bayer_color"));
+}
+
+function syncRawModeForSensor() {
+  const isMono = rawState.isMonochrome;
+  const modeBtns = document.querySelectorAll("#raw-mode-control .seg-btn");
+  modeBtns.forEach((btn) => {
+    const m = btn.dataset.mode;
+    if (isMono) {
+      if (m === "raw_gray") {
+        btn.classList.remove("hidden");
+        btn.textContent = "Monochrome";
+      } else {
+        btn.classList.add("hidden");
+      }
+    } else {
+      btn.classList.remove("hidden");
+      if (m === "raw_gray") btn.textContent = "Raw Gray";
+    }
+  });
+
+  if (isMono) {
+    rawState.mode = "raw_gray";
+  } else if (rawState.mode === "mono") {
+    rawState.mode = "bayer_color";
+  }
+
+  modeBtns.forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.mode === rawState.mode);
+  });
+
+  const histCh = document.getElementById("raw-hist-channels");
+  if (histCh) histCh.classList.toggle("hidden", isMono);
+
+  const gridTxt = document.getElementById("raw-cfa-grid-text");
+  if (gridTxt) gridTxt.textContent = isMono ? "Pixel Grid (≥8×)" : "CFA Grid (≥8×)";
 }
 
 function updateRawWarpControl() {
@@ -135,19 +172,21 @@ function updateRawWarpControl() {
   const txt = document.getElementById("raw-warp-text");
   if (!cb || !lbl) return;
 
-  const isBayer = rawState.mode === "bayer_color";
-  const canUse = rawState.hasWarp && !isBayer;
+  const isBayerMosaic = !rawState.isMonochrome && rawState.mode === "bayer_color";
+  const canUse = rawState.hasWarp && !isBayerMosaic;
   cb.disabled = !canUse;
   cb.checked = rawState.applyWarp && rawState.hasWarp;
   lbl.classList.toggle("is-disabled", !canUse);
   if (!rawState.hasWarp) {
     lbl.title = "This DNG does not contain an embedded geometric warp opcode";
     if (txt) txt.textContent = "Lens Warp (none)";
-  } else if (isBayer) {
+  } else if (isBayerMosaic) {
     lbl.title = "Geometric lens warp cannot be applied to the raw Bayer Mosaic view; switch to Raw Gray or R/G1/G2/B";
     if (txt) txt.textContent = "Lens Warp (non-Bayer)";
   } else {
-    lbl.title = "Apply embedded DNG geometric lens warp opcode to the displayed channel";
+    lbl.title = rawState.isMonochrome
+      ? "Apply embedded DNG geometric lens warp opcode to full-resolution monochrome pixels"
+      : "Apply embedded DNG geometric lens warp opcode to the displayed channel";
     if (txt) txt.textContent = "Apply Lens Warp";
   }
 }
@@ -260,8 +299,8 @@ function drawCanvas() {
     }
     ctx.stroke();
 
-    // Draw CFA channel labels inside cells when zoom >= 14x
-    if (rawState.zoom >= 14 && (x1 - x0) * (y1 - y0) <= 2500) {
+    // Draw CFA channel labels inside cells when zoom >= 14x (Bayer sensors only)
+    if (!rawState.isMonochrome && rawState.zoom >= 14 && (x1 - x0) * (y1 - y0) <= 2500) {
       ctx.font = `bold ${Math.min(13, Math.max(9, Math.floor(rawState.zoom * 0.34)))}px ui-monospace, monospace`;
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
@@ -323,7 +362,7 @@ async function fetchViewportImage() {
   const outW = alignedW <= maxOut ? Math.max(2, alignedW) : maxOut;
 
   const badge = document.getElementById("raw-loading-badge");
-  badge.textContent = "Rendering Bayer view…";
+  badge.textContent = rawState.isMonochrome ? "Rendering monochrome view…" : "Rendering Bayer view…";
   badge.classList.remove("hidden");
 
   try {
@@ -427,10 +466,11 @@ function renderStatsTableAndSummary(stats) {
   const sumEl = document.getElementById("raw-sensor-summary");
   const bl = stats.black_level || [[0, 0], [0, 0]];
   const blFlat = Array.isArray(bl[0]) ? [...bl[0], ...(bl[1] || [])] : bl;
+  const isMono = Boolean(stats.is_monochrome);
   sumEl.innerHTML = `
     <div class="metric-kv"><span>Active Sensor</span><strong class="mono">${stats.width} × ${stats.height}</strong></div>
     <div class="metric-kv"><span>Raw Buffer</span><strong class="mono">${stats.raw_width} × ${stats.raw_height}</strong></div>
-    <div class="metric-kv"><span>CFA Pattern</span><strong class="mono">${escapeHtml(stats.cfa_string || "?")}</strong></div>
+    <div class="metric-kv"><span>${isMono ? "Sensor Type" : "CFA Pattern"}</span><strong class="mono">${escapeHtml(isMono ? "Mono (LinearRaw)" : stats.cfa_string || "?")}</strong></div>
     <div class="metric-kv"><span>Total Pixels</span><strong class="mono">${formatNumber(stats.total_pixels)}</strong></div>
     <div class="metric-kv"><span>Black / White</span><strong class="mono">${blFlat.map((v) => Math.round(v)).join(",")} / ${Math.round(stats.white_level || 0)}</strong></div>
   `;
@@ -440,11 +480,13 @@ function renderStatsTableAndSummary(stats) {
   tbody.innerHTML = channels
     .map((ch) => {
       const col =
-        ch.name === "R"
-          ? "#fca5a5"
-          : ch.name === "B"
-            ? "#93c5fd"
-            : "#86efac";
+        ch.name === "Mono"
+          ? "#e5e7eb"
+          : ch.name === "R"
+            ? "#fca5a5"
+            : ch.name === "B"
+              ? "#93c5fd"
+              : "#86efac";
       return `
         <tr>
           <td style="color:${col};font-weight:700">${escapeHtml(ch.name)}</td>
@@ -618,7 +660,9 @@ export function initRawViewer() {
       if (sx >= 0 && sy >= 0 && sx < rawState.sensorW && sy < rawState.sensorH) {
         rawState.hoverSensorX = sx;
         rawState.hoverSensorY = sy;
-        hud.textContent = `x=${sx}, y=${sy} · CFA=${cfaLabelAt(sx, sy)} · Zoom ${document.getElementById("raw-zoom-readout").textContent}`;
+        hud.textContent = rawState.isMonochrome
+          ? `x=${sx}, y=${sy} · Mono · Zoom ${document.getElementById("raw-zoom-readout").textContent}`
+          : `x=${sx}, y=${sy} · CFA=${cfaLabelAt(sx, sy)} · Zoom ${document.getElementById("raw-zoom-readout").textContent}`;
         if (rawState.zoom >= 4) drawCanvas();
         probeAt(sx, sy);
       }
@@ -685,12 +729,18 @@ export async function loadRawTab(fileId, fileCache) {
   }
 
   rawState.stats = fileCache.rawStats;
+  const prevMono = rawState.isMonochrome;
+  rawState.isMonochrome = Boolean(rawState.stats.is_monochrome);
+  if (isNewFile && prevMono && !rawState.isMonochrome) {
+    rawState.mode = "bayer_color";
+  }
   rawState.sensorW = rawState.stats.width;
   rawState.sensorH = rawState.stats.height;
   rawState.hasWarp = Boolean(rawState.stats.has_warp_opcode);
   if (!rawState.hasWarp) {
     rawState.applyWarp = false;
   }
+  syncRawModeForSensor();
   updateRawWarpControl();
 
   renderStatsTableAndSummary(rawState.stats);

@@ -24,7 +24,7 @@ Commands:
           Convert a DNG file to TIFF, PNG, or JPEG using the pure-Julia or LibRaw engine.
           Options:
             -o, --output <path>        Output file path (.tiff, .tif, .png, .jpg, .jpeg)
-            --demosaic <algo>          malvar (default) | rcd | hamilton_adams | bilinear | half
+            --demosaic <algo>          malvar (default) | rcd | hamilton_adams | bilinear | half | none
             --engine <name>            julia (default) | libraw
             --ev <float>               Exposure compensation in EV (default: 0.0)
             --tone <curve>             srgb (default) | linear | filmic | profile
@@ -188,7 +188,8 @@ function cmd_inspect(args::Vector{String})
     @printf("  Endianness:    %s (%s)   Magic: %d\n", doc.endian == :big ? "Big-Endian" : "Little-Endian", doc.endian == :big ? "MM" : "II", doc.magic)
     @printf("  Camera:        %s\n", calib.camera_model)
     @printf("  DNG Version:   %s   Profile: %s\n", calib.dng_version, something(calib.profile_name, "—"))
-    @printf("  Raw IFD:       %s   CFA: %s   Bits: %d\n", something(doc.raw_ifd_path, "—"), calib.cfa_string, calib.bits_per_sample)
+    sensor_label = calib.is_monochrome ? "Monochrome (LinearRaw, $(calib.samples_per_pixel) spp)" : calib.cfa_string
+    @printf("  Raw IFD:       %s   Sensor: %s   Bits: %d\n", something(doc.raw_ifd_path, "—"), sensor_label, calib.bits_per_sample)
     @printf("  XMP Metadata:  %s\n", doc.xmp_xml === nothing ? "None" : "$(length(doc.xmp_xml)) chars")
     println()
 
@@ -243,15 +244,21 @@ function cmd_inspect(args::Vector{String})
             calib.default_crop_origin[1], calib.default_crop_origin[2],
             calib.default_crop_size[1], calib.default_crop_size[2])
     end
-    @printf("  Illuminants:        1=%s (%.0f K)  |  2=%s (%.0f K)  |  interp=%.3f\n",
-        calib.illuminant1_name, calib.illuminant1_cct,
-        calib.illuminant2_name, calib.illuminant2_cct,
-        calib.interp_weight)
-    @printf("  AsShotNeutral:      (%.4f, %.4f, %.4f)\n", calib.as_shot_neutral...)
-    @printf("  WB Gains (R,G,B):   (%.4f, %.4f, %.4f)\n", calib.wb_gains...)
-    @printf("  Estimated WB:       %.0f K   Tint: %+.4f   BaselineExposure: %+.2f EV\n",
-        calib.estimated_cct, calib.estimated_tint, calib.baseline_exposure)
-    _print_matrix("Camera -> Linear sRGB", calib.camera_to_srgb)
+    if calib.is_monochrome
+        @printf("  Sensor Type:        Monochrome (Photometric=%d, SamplesPerPixel=%d — no Bayer CFA or ColorMatrix)\n",
+            calib.photometric, calib.samples_per_pixel)
+        @printf("  BaselineExposure:   %+.2f EV\n", calib.baseline_exposure)
+    else
+        @printf("  Illuminants:        1=%s (%.0f K)  |  2=%s (%.0f K)  |  interp=%.3f\n",
+            calib.illuminant1_name, calib.illuminant1_cct,
+            calib.illuminant2_name, calib.illuminant2_cct,
+            calib.interp_weight)
+        @printf("  AsShotNeutral:      (%.4f, %.4f, %.4f)\n", calib.as_shot_neutral...)
+        @printf("  WB Gains (R,G,B):   (%.4f, %.4f, %.4f)\n", calib.wb_gains...)
+        @printf("  Estimated WB:       %.0f K   Tint: %+.4f   BaselineExposure: %+.2f EV\n",
+            calib.estimated_cct, calib.estimated_tint, calib.baseline_exposure)
+        _print_matrix("Camera -> Linear sRGB", calib.camera_to_srgb)
+    end
     println()
 
     total_opcodes = sum(length(v) for v in values(doc.opcodes); init=0)
@@ -284,11 +291,11 @@ function cmd_inspect(args::Vector{String})
         @printf("  Sensor Dimensions:  %d × %d (raw buffer: %d × %d)  CFA: %s  Decode: %.1f ms\n",
             raw.width, raw.height, raw.raw_width, raw.raw_height, raw.cfa_string, raw.decode_ms)
         println()
-        println("  Ch   Min     Max       Mean      Std        p1       p50       p99    ≤Black%   Clipped%")
-        println("  " * "─"^88)
+        println("  Ch    Min     Max       Mean      Std        p1       p50       p99    ≤Black%   Clipped%")
+        println("  " * "─"^89)
         for ch in analysis.channels
             @printf(
-                "  %-3s %6d  %6d  %8.1f  %7.1f  %8.1f  %8.1f  %8.1f  %7.3f%%  %7.3f%%\n",
+                "  %-4s %6d  %6d  %8.1f  %7.1f  %8.1f  %8.1f  %8.1f  %7.3f%%  %7.3f%%\n",
                 ch.name,
                 ch.min_val,
                 ch.max_val,
@@ -403,8 +410,8 @@ function cmd_convert(args::Vector{String})
         return 1
     end
 
-    if !(demosaic in (:malvar, :rcd, :hamilton_adams, :bilinear, :half))
-        println(stderr, "Error: --demosaic must be one of: malvar, rcd, hamilton_adams, bilinear, half")
+    if !(demosaic in (:none, :malvar, :rcd, :hamilton_adams, :bilinear, :half))
+        println(stderr, "Error: --demosaic must be one of: malvar, rcd, hamilton_adams, bilinear, half, none")
         return 1
     end
     if !(engine in (:julia, :libraw))

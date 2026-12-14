@@ -39,7 +39,7 @@ end
     IfdNode
 
 A node in the recursive TIFF/DNG IFD hierarchy.
-`role` is one of: `:raw_cfa`, `:preview_jpeg`, `:thumbnail_jpeg`, `:exif`, `:gps`, `:makernote`, `:other`.
+`role` is one of: `:raw_cfa`, `:raw_mono`, `:preview_jpeg`, `:thumbnail_jpeg`, `:exif`, `:gps`, `:makernote`, `:other`.
 """
 struct IfdNode
     path::String
@@ -99,6 +99,9 @@ struct ColorCalibration
     camera_model::String
     profile_name::Union{String, Nothing}
     dng_version::String
+    is_monochrome::Bool
+    photometric::Int
+    samples_per_pixel::Int
     cfa_pattern::NTuple{4, UInt8}
     cfa_string::String
     bits_per_sample::Int
@@ -138,9 +141,10 @@ end
 """
     RawSensorData
 
-Untouched raw CFA Bayer sensor values decoded via LibRaw_jll.
+Untouched raw sensor values decoded via LibRaw_jll (Bayer CFA or monochrome LinearRaw).
 `raw` has dimensions `(height, width)` with 1-based indexing `raw[y, x]`.
-`cfa_pattern` is `(TL, TR, BL, BR)` with `0=R, 1=G, 2=B`.
+`cfa_pattern` is `(TL, TR, BL, BR)` with `0=R, 1=G, 2=B` (unused when `is_monochrome == true`,
+where `cfa_string == "Mono"`).
 """
 struct RawSensorData
     path::String
@@ -149,6 +153,7 @@ struct RawSensorData
     height::Int
     raw_width::Int
     raw_height::Int
+    is_monochrome::Bool
     cfa_pattern::NTuple{4, UInt8}
     cfa_string::String
     color_maximum::Int
@@ -190,6 +195,7 @@ struct RawAnalysis
     width::Int
     height::Int
     total_pixels::Int
+    is_monochrome::Bool
     cfa_string::String
     black_level::Matrix{Float64}
     white_level::Float64

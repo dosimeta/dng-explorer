@@ -11,9 +11,10 @@ using TiffImages
 const REPO_DIR = normpath(joinpath(@__DIR__, ".."))
 const SAMPLE_DIR = get(ENV, "DNG_SAMPLE_DIR", joinpath(REPO_DIR, "sample-images"))
 
-const M240_PATH = joinpath(SAMPLE_DIR, "m240", "L1002699.DNG")
-const MEV1_PATH = joinpath(SAMPLE_DIR, "mev1", "L1000291.DNG")
-const Q3_PATH   = joinpath(SAMPLE_DIR, "q3",   "Q1002754.DNG")
+const M240_PATH    = joinpath(SAMPLE_DIR, "m240", "L1002699.DNG")
+const MEV1_PATH    = joinpath(SAMPLE_DIR, "mev1", "L1000291.DNG")
+const Q3_PATH      = joinpath(SAMPLE_DIR, "q3",   "Q1002754.DNG")
+const Q3_MONO_PATH = joinpath(SAMPLE_DIR, "q3-43-mono", "M1000031.DNG")
 
 const ALL_SAMPLES = [
     ("m240", "m240/L1002699.DNG", M240_PATH),
@@ -1154,6 +1155,195 @@ end
             verify_png_bytes(base64decode(split(j_lr["image_data_url"], ","; limit=2)[2]))
         finally
             close(srv_w)
+        end
+    end
+
+    # =========================================================================
+    # 10. Monochrome LinearRaw DNG (Leica Q3 43 Monochrom)
+    # =========================================================================
+    @testset "10. Monochrome LinearRaw DNG (Leica Q3 43 Monochrom)" begin
+        if isfile(Q3_MONO_PATH)
+            m_doc = parse_dng(Q3_MONO_PATH)
+            @test m_doc.endian == :little
+            @test m_doc.raw_ifd_path == "IFD0/SubIFD[0]"
+            m_raw_ifd = find_ifd(m_doc, "IFD0/SubIFD[0]")
+            @test m_raw_ifd !== nothing
+            @test m_raw_ifd.role == :raw_mono
+
+            # 100% non-overlapping span coverage
+            @test !isempty(m_doc.spans)
+            @test first(m_doc.spans).offset == 0
+            @test last(m_doc.spans).offset + last(m_doc.spans).length == m_doc.file_size
+            for i in 1:(length(m_doc.spans) - 1)
+                @test m_doc.spans[i].offset + m_doc.spans[i].length == m_doc.spans[i + 1].offset
+            end
+
+            # Calibration: Monochrome LinearRaw detected, no fake Bayer CFA / matrices
+            m_cal = extract_calibration(m_doc)
+            @test m_cal.is_monochrome == true
+            @test m_cal.photometric == 34892
+            @test m_cal.samples_per_pixel == 1
+            @test m_cal.cfa_string == "Mono"
+            @test m_cal.color_matrix1 === nothing
+            @test m_cal.color_matrix2 === nothing
+            @test m_cal.wb_gains == (1.0, 1.0, 1.0)
+            @test m_cal.camera_to_srgb == Matrix{Float64}(I, 3, 3)
+            @test has_warp_opcode(m_doc)
+            @test has_warp_opcode(m_cal)
+            # Bayer samples remain non-monochrome
+            @test !calibs["m240"].is_monochrome
+            @test !calibs["mev1"].is_monochrome
+            @test !calibs["q3"].is_monochrome
+
+            # Embedded previews extract cleanly
+            m_previews = extract_previews(m_doc)
+            @test length(m_previews) >= 3
+            @test any(p -> p.is_jpeg && p.is_full_size, m_previews)
+
+            # Fast multithreaded monochrome raw decode
+            m_raw = decode_raw(Q3_MONO_PATH)
+            @test m_raw.is_monochrome == true
+            @test m_raw.cfa_string == "Mono"
+            @test m_raw.width == 9536 && m_raw.height == 6344
+            @test extrema(m_raw.raw)[2] > 1000
+
+            # Raw sensor analysis: single "Mono" channel covering 100% of pixels
+            m_analysis = analyze_raw(m_raw, m_cal)
+            @test m_analysis.is_monochrome == true
+            @test m_analysis.cfa_string == "Mono"
+            @test length(m_analysis.channels) == 1
+            @test m_analysis.channels[1].name == "Mono"
+            @test m_analysis.channels[1].count == m_raw.width * m_raw.height
+            @test haskey(m_analysis.hist_linear, "Mono")
+            @test haskey(m_analysis.hist_log, "Mono")
+
+            # Pixel probe & raw viewport (including full-res warp)
+            m_probe = probe_pixel(m_raw, m_cal, 100, 100)
+            @test m_probe.cfa_label == "Mono"
+            @test all(==("Mono"), m_probe.neighborhood_cfa)
+            m_probe_w = probe_pixel(m_raw, m_cal, 100, 100; mode=:bayer_color, apply_warp=true)
+            @test m_probe_w.x != 100 || m_probe_w.y != 100
+
+            rv_mono = render_raw_view(m_raw, m_cal; mode=:bayer_color, out_w=320, apply_warp=false)
+            @test rv_mono[:, :, 1] == rv_mono[:, :, 2] == rv_mono[:, :, 3]
+            rv_mono_w = render_raw_view(m_raw, m_cal; mode=:raw_gray, out_w=320, apply_warp=true)
+            @test rv_mono_w[:, :, 1] == rv_mono_w[:, :, 2] == rv_mono_w[:, :, 3]
+            @test any(rv_mono .!= rv_mono_w)
+
+            # Pipeline: never fails on any demosaic symbol or stage, always neutral R == G == B
+            for st in (:raw_norm, :white_balance, :demosaic, :color_matrix, :final)
+                res = run_pipeline(m_raw, m_cal, PipelineParams(stage=st, demosaic=:rcd, preview_max_dim=400))
+                @test res.demosaic === :none
+                @test res.image[:, :, 1] == res.image[:, :, 2] == res.image[:, :, 3]
+                @test res.hist_r == res.hist_g == res.hist_b
+            end
+            for dm in (:none, :half, :bilinear, :malvar, :hamilton_adams, :rcd)
+                res = run_pipeline(m_raw, m_cal, PipelineParams(stage=:final, demosaic=dm, preview_max_dim=300))
+                @test res.demosaic === :none
+                @test res.image[:, :, 1] == res.image[:, :, 2] == res.image[:, :, 3]
+            end
+
+            # Monochrome Fit + ROI lens warp
+            mw_off = run_pipeline(m_raw, m_cal, PipelineParams(stage=:final, preview_max_dim=500, apply_warp=false))
+            mw_on  = run_pipeline(m_raw, m_cal, PipelineParams(stage=:final, preview_max_dim=500, apply_warp=true))
+            @test any(first(t) == "lens_warp" for t in mw_on.timings_ms)
+            @test mw_on.image[:, :, 1] == mw_on.image[:, :, 2] == mw_on.image[:, :, 3]
+            @test any(mw_off.image .!= mw_on.image)
+
+            mroi_off = DngExplorer.render_pipeline_roi(m_raw, m_cal, PipelineParams(stage=:final, demosaic=:half, apply_warp=false), (120, 120, 128, 128))
+            mroi_on  = DngExplorer.render_pipeline_roi(m_raw, m_cal, PipelineParams(stage=:final, demosaic=:half, apply_warp=true), (120, 120, 128, 128))
+            @test size(mroi_off.image) == (128, 128, 3)
+            @test size(mroi_on.image) == (128, 128, 3)
+            @test mroi_off.image[:, :, 1] == mroi_off.image[:, :, 2] == mroi_off.image[:, :, 3]
+            @test mroi_on.image[:, :, 1] == mroi_on.image[:, :, 2] == mroi_on.image[:, :, 3]
+            @test any(mroi_off.image .!= mroi_on.image)
+
+            # LibRaw 1-channel monochrome reference succeeds and returns neutral RGB
+            m_lr_ref = render_libraw_reference(Q3_MONO_PATH; output_bps=8)
+            @test size(m_lr_ref) == (6344, 9536, 3)
+            @test m_lr_ref[:, :, 1] == m_lr_ref[:, :, 2] == m_lr_ref[:, :, 3]
+
+            # Full-resolution stride-1 monochrome noise analysis
+            m_noise = analyze_noise(m_raw, m_cal)
+            @test m_noise["is_monochrome"] == true
+            @test m_noise["cfa_string"] == "Mono"
+            @test length(m_noise["channels"]) == 1
+            @test m_noise["channels"][1]["name"] == "Mono"
+            @test m_noise["channels"][1]["read_noise_dn"] > 0
+            @test m_noise["channels"][1]["dynamic_range_ev"] > 5
+            @test m_noise["green_balance"] === nothing
+            m_nmap = render_noise_map(m_raw, m_cal; metric=:sigma, out_w=256)
+            @test size(m_nmap, 2) == 256 && size(m_nmap, 3) == 3
+            m_patch = analyze_noise_patch(m_raw, m_cal, 2000, 2000; size_px=64)
+            @test m_patch["is_monochrome"] == true
+            @test length(m_patch["channels"]) == 1
+            @test m_patch["channels"][1]["name"] == "Mono"
+
+            # HTTP API endpoints for monochrome DNG
+            srv_m = DngExplorer.serve(; dir=SAMPLE_DIR, host="127.0.0.1", port=0, async=true)
+            try
+                pm = get_server_port(srv_m)
+                bm = "http://127.0.0.1:$pm"
+                mf = "q3-43-mono/M1000031.DNG"
+
+                r_st = HTTP.get("$bm/api/dng/structure?file=$mf")
+                @test r_st.status == 200
+                j_st = JSON.parse(String(r_st.body))
+                @test j_st["summary"]["is_monochrome"] == true
+                @test j_st["summary"]["cfa_pattern"] == "Mono"
+
+                r_cal = HTTP.get("$bm/api/dng/calibration?file=$mf")
+                @test r_cal.status == 200
+                j_cal = JSON.parse(String(r_cal.body))
+                @test j_cal["is_monochrome"] == true
+                @test j_cal["estimated_cct"] === nothing
+
+                r_rs = HTTP.get("$bm/api/dng/raw/stats?file=$mf")
+                @test r_rs.status == 200
+                j_rs = JSON.parse(String(r_rs.body))
+                @test j_rs["is_monochrome"] == true
+                @test length(j_rs["channels"]) == 1
+
+                r_pr = HTTP.post(
+                    "$bm/api/dng/pipeline/render",
+                    ["Content-Type" => "application/json"],
+                    JSON.json(Dict(
+                        "file" => mf,
+                        "engine" => "julia",
+                        "stage" => "final",
+                        "demosaic" => "none",
+                        "apply_warp" => true,
+                        "preview_max_dim" => 512,
+                    )),
+                )
+                @test r_pr.status == 200
+                j_pr = JSON.parse(String(r_pr.body))
+                @test j_pr["is_monochrome"] == true
+                @test j_pr["demosaic"] == "none"
+                verify_png_bytes(base64decode(split(j_pr["image_data_url"], ","; limit=2)[2]))
+
+                r_lr = HTTP.post(
+                    "$bm/api/dng/pipeline/render",
+                    ["Content-Type" => "application/json"],
+                    JSON.json(Dict(
+                        "file" => mf,
+                        "engine" => "libraw",
+                        "stage" => "final",
+                        "apply_warp" => true,
+                        "preview_max_dim" => 512,
+                    )),
+                )
+                @test r_lr.status == 200
+                verify_png_bytes(base64decode(split(JSON.parse(String(r_lr.body))["image_data_url"], ","; limit=2)[2]))
+
+                r_ns = HTTP.get("$bm/api/dng/raw/noise?file=$mf")
+                @test r_ns.status == 200
+                j_ns = JSON.parse(String(r_ns.body))
+                @test j_ns["is_monochrome"] == true
+                @test j_ns["green_balance"] === nothing
+            finally
+                close(srv_m)
+            end
         end
     end
 

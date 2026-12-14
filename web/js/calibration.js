@@ -52,13 +52,18 @@ function renderWbAndPhotometry(c) {
   const sub = document.getElementById("calib-profile-subtitle");
   const cctBadge = document.getElementById("calib-cct-badge");
   const container = document.getElementById("calib-wb-content");
+  const isMono = Boolean(c.is_monochrome);
 
-  sub.textContent = `${c.camera_model || "Camera"} · Profile: ${c.profile_name || "Embedded"} · DNG v${c.dng_version || "?"}`;
-  const cct = Number.isFinite(c.estimated_cct) ? `${Math.round(c.estimated_cct)} K` : "— K";
-  const tint = Number.isFinite(c.estimated_tint)
-    ? `Tint ${c.estimated_tint >= 0 ? "+" : ""}${c.estimated_tint.toFixed(4)}`
-    : "";
-  cctBadge.textContent = tint ? `${cct} · ${tint}` : cct;
+  sub.textContent = `${c.camera_model || "Camera"} · Profile: ${c.profile_name || (isMono ? "Monochrome LinearRaw" : "Embedded")} · DNG v${c.dng_version || "?"}`;
+  if (isMono) {
+    cctBadge.textContent = "Monochrome · LinearRaw";
+  } else {
+    const cct = Number.isFinite(c.estimated_cct) ? `${Math.round(c.estimated_cct)} K` : "— K";
+    const tint = Number.isFinite(c.estimated_tint)
+      ? `Tint ${c.estimated_tint >= 0 ? "+" : ""}${c.estimated_tint.toFixed(4)}`
+      : "";
+    cctBadge.textContent = tint ? `${cct} · ${tint}` : cct;
+  }
 
   const gains = c.wb_gains || [1, 1, 1];
   const neutral = c.as_shot_neutral || [1, 1, 1];
@@ -70,19 +75,23 @@ function renderWbAndPhotometry(c) {
     { name: "Blue", g: gains[2], n: neutral[2], color: "#3b82f6" },
   ];
 
-  const barsHtml = channels
-    .map((ch) => {
-      const pct = Math.min(100, Math.max(4, ((Number(ch.g) || 0) / maxGain) * 100));
-      return `
-        <div class="wb-bar-row">
-          <span class="mono" style="color:${ch.color};font-weight:600">${ch.name}</span>
-          <div class="wb-bar-track">
-            <div class="wb-bar-fill" style="width:${pct.toFixed(1)}%;background:${ch.color}"></div>
-          </div>
-          <span class="mono" style="text-align:right">×${Number(ch.g || 0).toFixed(3)} <span class="muted-sm">(${Number(ch.n || 0).toFixed(3)})</span></span>
-        </div>`;
-    })
-    .join("");
+  const topBlockHtml = isMono
+    ? `<div class="mono-banner">
+        <strong>Monochrome LinearRaw Sensor</strong> (Photometric=${escapeHtml(c.photometric ?? 34892)}, SamplesPerPixel=${escapeHtml(c.samples_per_pixel ?? 1)}) — No Bayer CFA filter array, White Balance multipliers, or RGB ColorMatrix apply.
+      </div>`
+    : `<div class="wb-bars">${channels
+        .map((ch) => {
+          const pct = Math.min(100, Math.max(4, ((Number(ch.g) || 0) / maxGain) * 100));
+          return `
+            <div class="wb-bar-row">
+              <span class="mono" style="color:${ch.color};font-weight:600">${ch.name}</span>
+              <div class="wb-bar-track">
+                <div class="wb-bar-fill" style="width:${pct.toFixed(1)}%;background:${ch.color}"></div>
+              </div>
+              <span class="mono" style="text-align:right">×${Number(ch.g || 0).toFixed(3)} <span class="muted-sm">(${Number(ch.n || 0).toFixed(3)})</span></span>
+            </div>`;
+        })
+        .join("")}</div>`;
 
   const bl = c.black_level || [[0, 0], [0, 0]];
   const blFlat = Array.isArray(bl[0]) ? [...bl[0], ...(bl[1] || [])] : bl;
@@ -94,13 +103,13 @@ function renderWbAndPhotometry(c) {
   const activeStr = c.active_area ? `[${c.active_area.join(", ")}]` : "—";
 
   container.innerHTML = `
-    <div class="wb-bars">${barsHtml}</div>
+    ${topBlockHtml}
     <div class="calib-kv-grid">
       <div class="kv-box"><div class="k">BlackLevel (2×2)</div><div class="v">[${escapeHtml(blStr)}]</div></div>
       <div class="kv-box"><div class="k">WhiteLevel</div><div class="v">${Number(c.white_level ?? 0).toLocaleString()}</div></div>
       <div class="kv-box"><div class="k">BaselineExposure</div><div class="v">${Number(c.baseline_exposure ?? 0) >= 0 ? "+" : ""}${Number(c.baseline_exposure ?? 0).toFixed(2)} EV</div></div>
-      <div class="kv-box"><div class="k">Interp Weight</div><div class="v">${Number(c.interp_weight ?? 0).toFixed(3)}</div></div>
-      <div class="kv-box"><div class="k">CFA / Bit Depth</div><div class="v">${escapeHtml(c.cfa_string || "?")} · ${c.bits_per_sample || "?"}-bit</div></div>
+      <div class="kv-box"><div class="k">${isMono ? "Colorimetry" : "Interp Weight"}</div><div class="v">${isMono ? "N/A (Monochrome)" : Number(c.interp_weight ?? 0).toFixed(3)}</div></div>
+      <div class="kv-box"><div class="k">${isMono ? "Sensor / Bit Depth" : "CFA / Bit Depth"}</div><div class="v">${escapeHtml(isMono ? "Mono (LinearRaw)" : c.cfa_string || "?")} · ${c.bits_per_sample || "?"}-bit</div></div>
       <div class="kv-box"><div class="k">DefaultCrop</div><div class="v">${escapeHtml(cropStr)}</div></div>
       <div class="kv-box"><div class="k">ActiveArea</div><div class="v">${escapeHtml(activeStr)}</div></div>
       <div class="kv-box"><div class="k">Linearization LUT</div><div class="v">${c.has_linearization_table ? "Present" : "None (Linear)"}</div></div>
@@ -201,6 +210,12 @@ function matrixCardHtml(title, subtitle, mat) {
 function renderMatrices(c) {
   const grid = document.getElementById("calib-matrices-grid");
   const sub = document.getElementById("calib-illuminant-subtitle");
+
+  if (c.is_monochrome) {
+    sub.textContent = "Monochrome sensor — no ColorMatrix / ForwardMatrix colorimetric transform";
+    grid.innerHTML = `<div class="loading-inline">Monochrome LinearRaw DNGs contain a single achromatic luminance plane without RGB ColorMatrix or ForwardMatrix transforms.</div>`;
+    return;
+  }
 
   const il1 = c.illuminant1 || {};
   const il2 = c.illuminant2 || {};
@@ -583,7 +598,7 @@ function renderOpcodes(c, fileId, onOpenLightbox) {
                         <option value="2">Plane 2 (B)</option>
                         <option value="ca_rb">Chromatic Δ (R−B)</option>
                       `
-                      : `<option value="0" selected>Plane 0</option>`;
+                      : `<option value="0" selected>${c.is_monochrome ? "Plane 0 (Mono)" : "Plane 0"}</option>`;
 
                   return `
                     <div class="opcode-item opcode-item-warp">

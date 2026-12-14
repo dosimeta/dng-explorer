@@ -334,9 +334,9 @@
                 <span id="raw-zoom-readout" class="mono zoom-pill">Fit</span>
               </div>
 
-              <label class="checkbox-inline" title="Show CFA pixel grid and R/G/B labels when zoomed ≥ 8×">
+              <label class="checkbox-inline" id="raw-cfa-grid-label" title="Show pixel grid and CFA labels when zoomed ≥ 8×">
                 <input id="raw-cfa-grid-toggle" type="checkbox" checked />
-                <span>CFA Grid (≥8×)</span>
+                <span id="raw-cfa-grid-text">CFA Grid (≥8×)</span>
               </label>
 
               <label class="checkbox-inline is-disabled" id="raw-warp-label" title="Apply embedded DNG geometric warp opcode (disabled in Bayer Mosaic view)">
@@ -486,9 +486,14 @@
             </div>
 
             <div class="form-stack">
+              <div id="pipe-mono-banner" class="mono-banner hidden">
+                <strong>Monochrome LinearRaw Sensor</strong> — White Balance, Demosaicing, and Color Matrix are bypassed so full native 1:1 luminance resolution is preserved.
+              </div>
+
               <div class="form-field">
                 <label for="pipe-demosaic">Demosaic Algorithm</label>
                 <select id="pipe-demosaic">
+                  <option value="none" hidden>Bypassed (Monochrome — No CFA)</option>
                   <option value="malvar" selected>Malvar-He-Cutler 5×5 (Fast Sharp)</option>
                   <option value="rcd">RCD Ratio-Corrected (Capture One Style)</option>
                   <option value="hamilton_adams">Hamilton–Adams + Median (Adobe ACR Style)</option>
@@ -673,8 +678,8 @@
             <div class="panel-card">
               <div class="panel-header compact">
                 <div>
-                  <h2 class="panel-title">Output RGB Histogram</h2>
-                  <p class="panel-subtitle">256-bin distribution of rendered RGB output</p>
+                  <h2 class="panel-title" id="pipe-hist-title">Output RGB Histogram</h2>
+                  <p class="panel-subtitle" id="pipe-hist-subtitle">256-bin distribution of rendered RGB output</p>
                 </div>
                 <div class="segmented-control" id="pipe-hist-scale">
                   <button class="seg-btn active" data-scale="linear" type="button">Linear</button>

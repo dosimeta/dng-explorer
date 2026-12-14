@@ -96,8 +96,97 @@ end
 Computes exact per-channel (`R`, `G1`, `G2`, `B`) raw sensor statistics and `bins`-bin
 linear/log histograms over `[0, white_level]` in a single multithreaded pass.
 """
+function _analyze_raw_mono(raw::RawSensorData, calib::ColorCalibration, bins::Int)::RawAnalysis
+    h, w = size(raw.raw)
+    total_pixels = h * w
+    wl = _effective_white_level(raw, calib)
+    bl = isempty(calib.black_level) ? 0.0 : (sum(calib.black_level) / length(calib.black_level))
+
+    nchunks = min(max(Threads.nthreads(), 1), max(w, 1))
+    local_hists = [zeros(Int, 65536) for _ in 1:nchunks]
+    raw_mat = raw.raw
+
+    Threads.@threads for chunk in 1:nchunks
+        c_start = div((chunk - 1) * w, nchunks) + 1
+        c_end   = div(chunk * w, nchunks)
+        lh = local_hists[chunk]
+        @inbounds for c in c_start:c_end
+            for r in 1:h
+                lh[Int(raw_mat[r, c]) + 1] += 1
+            end
+        end
+    end
+
+    cnts = local_hists[1]
+    for k in 2:nchunks
+        @inbounds cnts .+= local_hists[k]
+    end
+
+    hist_edges = [wl * i / bins for i in 0:bins]
+    inv_wl_bins = Float64(bins) / max(wl, 1.0)
+
+    n = 0
+    min_v = 65535
+    max_v = 0
+    sum_v = 0.0
+    below_black = 0
+    clipped = 0
+    h_lin = zeros(Int, bins)
+
+    @inbounds for idx in 1:65536
+        c = cnts[idx]
+        c == 0 && continue
+        v = idx - 1
+        n += c
+        v < min_v && (min_v = v)
+        v > max_v && (max_v = v)
+        fv = Float64(v)
+        sum_v += fv * c
+        fv <= bl && (below_black += c)
+        fv >= wl && (clipped += c)
+        b = clamp(floor(Int, fv * inv_wl_bins) + 1, 1, bins)
+        h_lin[b] += c
+    end
+
+    if n == 0
+        min_v = 0; max_v = 0; mean_v = 0.0; std_v = 0.0
+        p1 = 0.0; p50 = 0.0; p99 = 0.0; below_pct = 0.0; clip_pct = 0.0
+    else
+        mean_v = sum_v / n
+        var_acc = 0.0
+        @inbounds for idx in 1:65536
+            c = cnts[idx]
+            c == 0 && continue
+            d = Float64(idx - 1) - mean_v
+            var_acc += d * d * c
+        end
+        std_v = n > 1 ? sqrt(var_acc / (n - 1)) : 0.0
+        p1  = _quantile_from_hist(cnts, n, 0.01)
+        p50 = _quantile_from_hist(cnts, n, 0.50)
+        p99 = _quantile_from_hist(cnts, n, 0.99)
+        below_pct = 100.0 * below_black / n
+        clip_pct  = 100.0 * clipped / n
+    end
+
+    ch_stats = ChannelStats(
+        "Mono", n, min_v, max_v, mean_v, p50, std_v,
+        p1, p50, p99, bl, wl, below_black, below_pct, clipped, clip_pct,
+    )
+    hist_linear = Dict{String, Vector{Int}}("Mono" => h_lin)
+    hist_log = Dict{String, Vector{Float64}}("Mono" => [log10(1.0 + Float64(c)) for c in h_lin])
+
+    return RawAnalysis(
+        w, h, total_pixels, true, "Mono",
+        copy(calib.black_level), wl, [ch_stats], bins, hist_edges, hist_linear, hist_log,
+    )
+end
+
 function analyze_raw(raw::RawSensorData, calib::ColorCalibration; bins::Int=256)::RawAnalysis
     bins >= 1 || throw(ArgumentError("bins must be >= 1, got $(bins)"))
+
+    if raw.is_monochrome || calib.is_monochrome
+        return _analyze_raw_mono(raw, calib, bins)
+    end
 
     h, w = size(raw.raw)
     total_pixels = h * w
@@ -236,6 +325,7 @@ function analyze_raw(raw::RawSensorData, calib::ColorCalibration; bins::Int=256)
         w,
         h,
         total_pixels,
+        false,
         raw.cfa_string,
         copy(calib.black_level),
         wl,
@@ -265,12 +355,13 @@ function probe_pixel(
     apply_warp::Bool=false,
 )::PixelProbe
     h, w = size(raw.raw)
+    is_mono = raw.is_monochrome || calib.is_monochrome
     px = Int(x)
     py = Int(y)
-    if apply_warp && mode !== :bayer_color
+    if apply_warp && (is_mono || mode !== :bayer_color)
         warps = _extract_warp_opcodes(calib.opcodes)
         if !isempty(warps)
-            ch = mode === :channel_r ? 1 : (mode === :channel_b ? 3 : 2)
+            ch = is_mono ? 1 : (mode === :channel_r ? 1 : (mode === :channel_b ? 3 : 2))
             xs, ys = _eval_warp_chain(warps, ch, Float64(px) + 0.5, Float64(py) + 0.5, Float64(w), Float64(h))
             px = floor(Int, xs)
             py = floor(Int, ys)
@@ -279,12 +370,12 @@ function probe_pixel(
     cx = clamp(px, 0, w - 1)
     cy = clamp(py, 0, h - 1)
 
-    labels = _cfa_phase_label_matrix(raw.cfa_pattern)
     rp = (cy & 1) + 1
     cp = (cx & 1) + 1
 
     raw_dn = Int(raw.raw[cy + 1, cx + 1])
-    cfa_label = labels[rp, cp]
+    labels = is_mono ? nothing : _cfa_phase_label_matrix(raw.cfa_pattern)
+    cfa_label = is_mono ? "Mono" : labels[rp, cp]
     bl = _phase_black_level(calib.black_level, rp, cp)
     wl = _effective_white_level(raw, calib)
     denom = max(wl - bl, 1.0)
@@ -301,7 +392,7 @@ function probe_pixel(
             j = dx + 3
             if 0 <= ny < h && 0 <= nx < w
                 nb_dn[i, j] = Int(raw.raw[ny + 1, nx + 1])
-                nb_cfa[i, j] = labels[(ny & 1) + 1, (nx & 1) + 1]
+                nb_cfa[i, j] = is_mono ? "Mono" : labels[(ny & 1) + 1, (nx & 1) + 1]
             else
                 nb_dn[i, j] = 0
                 nb_cfa[i, j] = "-"
@@ -538,6 +629,52 @@ function _render_channel_view!(
     return out
 end
 
+function _render_mono_warped!(
+    out::Array{UInt8, 3},
+    raw_mat::Matrix{UInt16},
+    bl22::NTuple{4, Float32},
+    inv_span22::NTuple{4, Float32},
+    warps::Vector{_WarpOpcode},
+    vx::Int, vy::Int,
+    scale_x::Float64, scale_y::Float64,
+    stretch::Symbol, auto_lo::Float32, auto_inv_span::Float32,
+)
+    sensor_h, sensor_w = size(raw_mat)
+    out_h, out_w_actual, _ = size(out)
+    sw_f = Float64(sensor_w)
+    sh_f = Float64(sensor_h)
+    max_fx = Float64(sensor_w)
+    max_fy = Float64(sensor_h)
+
+    @inline function _sample_mono(r1::Int, c1::Int)::Float32
+        pidx = (((r1 - 1) & 1) << 1) + ((c1 - 1) & 1) + 1
+        @inbounds return (Float32(raw_mat[r1, c1]) - bl22[pidx]) * inv_span22[pidx]
+    end
+
+    Threads.@threads for ox in 1:out_w_actual
+        xd = Float64(vx) + (Float64(ox) - 0.5) * scale_x
+        @inbounds for oy in 1:out_h
+            yd = Float64(vy) + (Float64(oy) - 0.5) * scale_y
+            xs, ys = _eval_warp_chain(warps, 1, xd, yd, sw_f, sh_f)
+            if xs < 0.0 || xs > sw_f || ys < 0.0 || ys > sh_f
+                out[oy, ox, 1] = 0x00; out[oy, ox, 2] = 0x00; out[oy, ox, 3] = 0x00
+            else
+                fx = clamp(xs + 0.5, 1.0, max_fx)
+                fy = clamp(ys + 0.5, 1.0, max_fy)
+                x0 = floor(Int, fx); y0 = floor(Int, fy)
+                x1 = min(x0 + 1, sensor_w); y1 = min(y0 + 1, sensor_h)
+                tx = Float32(fx - x0); ty = Float32(fy - y0)
+                v00 = _sample_mono(y0, x0); v10 = _sample_mono(y0, x1)
+                v01 = _sample_mono(y1, x0); v11 = _sample_mono(y1, x1)
+                t = (v00 + tx * (v10 - v00)) * (1.0f0 - ty) + (v01 + tx * (v11 - v01)) * ty
+                u = _apply_view_stretch(t, stretch, auto_lo, auto_inv_span)
+                out[oy, ox, 1] = u; out[oy, ox, 2] = u; out[oy, ox, 3] = u
+            end
+        end
+    end
+    return out
+end
+
 function _render_gray_warped!(
     out::Array{UInt8, 3},
     raw_mat::Matrix{UInt16},
@@ -678,10 +815,13 @@ function render_raw_view(
     stretch::Symbol=:auto,
     apply_warp::Bool=false,
 )::Array{UInt8, 3}
-    mode in (:bayer_color, :raw_gray, :channel_r, :channel_g1, :channel_g2, :channel_b) ||
+    mode in (:bayer_color, :raw_gray, :mono, :channel_r, :channel_g1, :channel_g2, :channel_b) ||
         throw(ArgumentError("Unsupported render_raw_view mode: $(mode)"))
     stretch in (:auto, :linear, :gamma) ||
         throw(ArgumentError("Unsupported render_raw_view stretch: $(stretch)"))
+
+    is_mono = raw.is_monochrome || calib.is_monochrome
+    eff_mode = (is_mono || mode === :mono) ? :raw_gray : mode
 
     sensor_h, sensor_w = size(raw.raw)
     vx, vy, vw, vh = if w <= 0 || h <= 0
@@ -716,17 +856,21 @@ function render_raw_view(
     scale_x = Float64(vw) / Float64(out_w_actual)
     scale_y = Float64(vh) / Float64(out_h)
     zoomed_in = (vw <= out_w_actual)
-    warps = (apply_warp && mode !== :bayer_color) ? _extract_warp_opcodes(calib.opcodes) : _WarpOpcode[]
+    warps = (apply_warp && (is_mono || eff_mode !== :bayer_color)) ? _extract_warp_opcodes(calib.opcodes) : _WarpOpcode[]
 
-    if mode === :bayer_color
+    if eff_mode === :bayer_color
         if zoomed_in
             _render_bayer_zoomed!(out, raw.raw, raw.cfa_pattern, bl22, inv_span22, vx, vy, scale_x, scale_y, stretch, auto_lo, auto_inv_span)
         else
             _render_bayer_overview!(out, raw.raw, raw.cfa_pattern, bl22, inv_span22, vx, vy, scale_x, scale_y, stretch, auto_lo, auto_inv_span)
         end
-    elseif mode === :raw_gray
+    elseif eff_mode === :raw_gray
         if !isempty(warps)
-            _render_gray_warped!(out, raw.raw, bl22, inv_span22, warps, vx, vy, scale_x, scale_y, stretch, auto_lo, auto_inv_span)
+            if is_mono
+                _render_mono_warped!(out, raw.raw, bl22, inv_span22, warps, vx, vy, scale_x, scale_y, stretch, auto_lo, auto_inv_span)
+            else
+                _render_gray_warped!(out, raw.raw, bl22, inv_span22, warps, vx, vy, scale_x, scale_y, stretch, auto_lo, auto_inv_span)
+            end
         elseif zoomed_in
             _render_gray_zoomed!(out, raw.raw, bl22, inv_span22, vx, vy, scale_x, scale_y, stretch, auto_lo, auto_inv_span)
         else
@@ -734,9 +878,9 @@ function render_raw_view(
         end
     else
         if !isempty(warps)
-            _render_channel_warped!(out, raw.raw, raw.cfa_pattern, bl22, inv_span22, warps, mode, vx, vy, scale_x, scale_y, stretch, auto_lo, auto_inv_span)
+            _render_channel_warped!(out, raw.raw, raw.cfa_pattern, bl22, inv_span22, warps, eff_mode, vx, vy, scale_x, scale_y, stretch, auto_lo, auto_inv_span)
         else
-            _render_channel_view!(out, raw.raw, raw.cfa_pattern, bl22, inv_span22, mode, vx, vy, scale_x, scale_y, stretch, auto_lo, auto_inv_span)
+            _render_channel_view!(out, raw.raw, raw.cfa_pattern, bl22, inv_span22, eff_mode, vx, vy, scale_x, scale_y, stretch, auto_lo, auto_inv_span)
         end
     end
 

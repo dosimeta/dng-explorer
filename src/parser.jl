@@ -614,8 +614,15 @@ function _classify_ifd_role(tags::Vector{TagEntry}, namespace::Symbol)::Symbol
                      !isempty(_u64_vec_tag(tags, 0x0144)) ||
                      !isempty(_u64_vec_tag(tags, 0x0201))
 
-    if photo in (32803, 34892) && (new_subfile == 0 || new_subfile == -1 || (new_subfile & 1) == 0)
-        return :raw_cfa
+    samples_per_pixel = _int_tag(tags, 0x0115, 1)
+    has_cfa_pattern = any(t -> t.id == 0x828e, tags)
+
+    if (new_subfile == 0 || new_subfile == -1 || (new_subfile & 1) == 0)
+        if photo == 32803
+            return :raw_cfa
+        elseif photo == 34892 || (photo == 1 && samples_per_pixel == 1 && !has_cfa_pattern && has_image_data)
+            return (samples_per_pixel == 1 && !has_cfa_pattern) ? :raw_mono : :raw_cfa
+        end
     end
 
     if has_image_data && (comp in (6, 7) || photo in (2, 6) || !isempty(_u64_vec_tag(tags, 0x0201)))
@@ -792,10 +799,10 @@ function _parse_ifd(
     jpeg_offs = _u64_vec_tag(tags, 0x0201)
     jpeg_cnts = _u64_vec_tag(tags, 0x0202)
 
-    if role === :raw_cfa
+    if role === :raw_cfa || role === :raw_mono
         w = _int_tag(tags, 0x0100, 0)
         h = _int_tag(tags, 0x0101, 0)
-        lbl = "Raw CFA Image ($(w)×$(h))"
+        lbl = role === :raw_mono ? "Raw Monochrome Image ($(w)×$(h))" : "Raw CFA Image ($(w)×$(h))"
         _add_merged_data_spans!(raw_spans, strip_offs, strip_cnts, 70, :raw_data, lbl, path)
         _add_merged_data_spans!(raw_spans, tile_offs, tile_cnts, 70, :raw_data, lbl, path)
     elseif role in (:preview_jpeg, :thumbnail_jpeg)
@@ -925,11 +932,11 @@ end
 # Primary Raw IFD Finder
 # ---------------------------------------------------------------------------
 function _find_primary_raw_path(ifds::Vector{IfdNode})::Union{String, Nothing}
-    # Pass 1: exact match (NewSubfileType == 0 && Photometric in (32803, 34892))
+    # Pass 1: exact match (NewSubfileType == 0 && (Photometric in (32803, 34892) || role == :raw_mono))
     function search_strict(node::IfdNode)::Union{String, Nothing}
         nst = _int_tag(node.tags, 0x00fe, 0)
         photo = _int_tag(node.tags, 0x0106, -1)
-        if nst == 0 && photo in (32803, 34892)
+        if nst == 0 && (photo in (32803, 34892) || node.role === :raw_mono)
             return node.path
         end
         for ch in node.children
@@ -944,9 +951,9 @@ function _find_primary_raw_path(ifds::Vector{IfdNode})::Union{String, Nothing}
         p !== nothing && return p
     end
 
-    # Pass 2: fallback to any node with role == :raw_cfa or CFA/LinearRaw photometric
+    # Pass 2: fallback to any node with role in (:raw_cfa, :raw_mono) or CFA/LinearRaw photometric
     function search_fallback(node::IfdNode)::Union{String, Nothing}
-        if node.role === :raw_cfa || _int_tag(node.tags, 0x0106, -1) in (32803, 34892)
+        if node.role === :raw_cfa || node.role === :raw_mono || _int_tag(node.tags, 0x0106, -1) in (32803, 34892)
             return node.path
         end
         for ch in node.children

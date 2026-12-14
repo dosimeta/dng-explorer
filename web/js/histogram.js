@@ -15,10 +15,11 @@ function setupCanvas(canvas) {
 }
 
 const RAW_CHANNEL_STYLE = {
-  R:  { stroke: "#ef4444", fill: "rgba(239, 68, 68, 0.16)" },
-  G1: { stroke: "#22c55e", fill: "rgba(34, 197, 94, 0.14)" },
-  G2: { stroke: "#10b981", fill: "rgba(16, 185, 129, 0.12)" },
-  B:  { stroke: "#3b82f6", fill: "rgba(59, 130, 246, 0.16)" },
+  R:    { stroke: "#ef4444", fill: "rgba(239, 68, 68, 0.16)" },
+  G1:   { stroke: "#22c55e", fill: "rgba(34, 197, 94, 0.14)" },
+  G2:   { stroke: "#10b981", fill: "rgba(16, 185, 129, 0.12)" },
+  B:    { stroke: "#3b82f6", fill: "rgba(59, 130, 246, 0.16)" },
+  Mono: { stroke: "#e5e7eb", fill: "rgba(229, 231, 235, 0.20)" },
 };
 
 export function drawRawHistogram(canvas, stats, { scale = "log", visible = { R: true, G1: true, G2: true, B: true } } = {}) {
@@ -57,7 +58,10 @@ export function drawRawHistogram(canvas, stats, { scale = "log", visible = { R: 
   const histSource = scale === "log" ? stats.hist_log : stats.hist_linear;
   if (!histSource) return;
 
-  const activeChannels = ["R", "G1", "G2", "B"].filter((ch) => visible[ch] && Array.isArray(histSource[ch]));
+  const activeChannels =
+    stats.is_monochrome || Array.isArray(histSource.Mono)
+      ? ["Mono"].filter((ch) => Array.isArray(histSource[ch]))
+      : ["R", "G1", "G2", "B"].filter((ch) => visible[ch] && Array.isArray(histSource[ch]));
   let maxVal = 0;
   for (const ch of activeChannels) {
     for (const v of histSource[ch]) {
@@ -144,7 +148,7 @@ export function drawRawHistogram(canvas, stats, { scale = "log", visible = { R: 
   ctx.fillText(`${Math.round(maxEdge)} DN`, padL + plotW, h - 6);
 }
 
-export function drawRgbHistogram(canvas, hist, { scale = "linear" } = {}) {
+export function drawRgbHistogram(canvas, hist, { scale = "linear", isMonochrome = false } = {}) {
   if (!canvas || !hist) return;
   const { ctx, w, h } = setupCanvas(canvas);
 
@@ -169,11 +173,15 @@ export function drawRgbHistogram(canvas, hist, { scale = "linear" } = {}) {
     ctx.stroke();
   }
 
-  const channels = [
-    { arr: hist.r, stroke: "#ef4444", fill: "rgba(239, 68, 68, 0.22)" },
-    { arr: hist.g, stroke: "#22c55e", fill: "rgba(34, 197, 94, 0.20)" },
-    { arr: hist.b, stroke: "#3b82f6", fill: "rgba(59, 130, 246, 0.22)" },
-  ].filter((c) => Array.isArray(c.arr) && c.arr.length > 1);
+  const channels = isMonochrome
+    ? [{ arr: hist.g || hist.r, stroke: "#e5e7eb", fill: "rgba(229, 231, 235, 0.24)" }].filter(
+        (c) => Array.isArray(c.arr) && c.arr.length > 1
+      )
+    : [
+        { arr: hist.r, stroke: "#ef4444", fill: "rgba(239, 68, 68, 0.22)" },
+        { arr: hist.g, stroke: "#22c55e", fill: "rgba(34, 197, 94, 0.20)" },
+        { arr: hist.b, stroke: "#3b82f6", fill: "rgba(59, 130, 246, 0.22)" },
+      ].filter((c) => Array.isArray(c.arr) && c.arr.length > 1);
 
   const transform = (v) => (scale === "log" ? Math.log10(1 + Math.max(0, v)) : Math.max(0, v));
 

@@ -612,6 +612,9 @@ function _handle_structure(state::ServerState, q::AbstractDict)
         "raw_width" => raw_w,
         "raw_height" => raw_h,
         "bits_per_sample" => calib.bits_per_sample,
+        "is_monochrome" => calib.is_monochrome,
+        "photometric" => calib.photometric,
+        "samples_per_pixel" => calib.samples_per_pixel,
         "cfa_pattern" => calib.cfa_string,
         "compression" => compression_str,
         "black_level" => bl_flat,
@@ -781,6 +784,9 @@ function _handle_calibration(state::ServerState, q::AbstractDict)
         "camera_model" => c.camera_model,
         "profile_name" => c.profile_name,
         "dng_version" => c.dng_version,
+        "is_monochrome" => c.is_monochrome,
+        "photometric" => c.photometric,
+        "samples_per_pixel" => c.samples_per_pixel,
         "cfa_string" => c.cfa_string,
         "bits_per_sample" => c.bits_per_sample,
         "black_level" => _mat_to_rows(c.black_level),
@@ -809,8 +815,8 @@ function _handle_calibration(state::ServerState, q::AbstractDict)
         "as_shot_neutral" => [_safe_num(v) for v in c.as_shot_neutral],
         "analog_balance" => [_safe_num(v) for v in c.analog_balance],
         "wb_gains" => [_safe_num(v) for v in c.wb_gains],
-        "estimated_cct" => _safe_num(c.estimated_cct),
-        "estimated_tint" => _safe_num(c.estimated_tint),
+        "estimated_cct" => c.is_monochrome ? nothing : _safe_num(c.estimated_cct),
+        "estimated_tint" => c.is_monochrome ? nothing : _safe_num(c.estimated_tint),
         "baseline_exposure" => _safe_num(c.baseline_exposure),
         "interp_weight" => _safe_num(c.interp_weight),
         "camera_to_xyz_d50" => _mat_to_rows(c.camera_to_xyz_d50),
@@ -857,6 +863,7 @@ function _handle_raw_stats(state::ServerState, q::AbstractDict)
         "raw_width" => raw.raw_width,
         "raw_height" => raw.raw_height,
         "total_pixels" => analysis.total_pixels,
+        "is_monochrome" => analysis.is_monochrome,
         "cfa_string" => raw.cfa_string,
         "cfa_pattern" => [Int(c) for c in raw.cfa_pattern],
         "black_level" => _mat_to_rows(analysis.black_level),
@@ -880,7 +887,7 @@ function _parse_bool_param(params::AbstractDict, key::String, default::Bool=fals
     return s in ("1", "true", "yes", "on")
 end
 
-const _VALID_RAW_MODES = (:bayer_color, :raw_gray, :channel_r, :channel_g1, :channel_g2, :channel_b)
+const _VALID_RAW_MODES = (:bayer_color, :raw_gray, :mono, :channel_r, :channel_g1, :channel_g2, :channel_b)
 const _VALID_STRETCHES = (:auto, :linear, :gamma)
 
 function _handle_raw_view(state::ServerState, q::AbstractDict)
@@ -1003,7 +1010,7 @@ end
 
 const _VALID_ENGINES = (:julia, :libraw)
 const _VALID_STAGES = (:raw_norm, :white_balance, :demosaic, :color_matrix, :final)
-const _VALID_DEMOSAICS = (:half, :bilinear, :malvar, :hamilton_adams, :rcd)
+const _VALID_DEMOSAICS = (:none, :half, :bilinear, :malvar, :hamilton_adams, :rcd)
 const _VALID_WB_MODES = (:as_shot, :none, :custom)
 const _VALID_COLOR_SPACES = (:srgb, :display_p3, :camera_raw)
 const _VALID_TONE_CURVES = (:srgb, :linear, :filmic, :profile)
@@ -1146,6 +1153,7 @@ function _handle_pipeline_render(state::ServerState, req::HTTP.Request)
             "h" => clamped_roi[4],
         ),
         "engine" => String(engine),
+        "is_monochrome" => (raw.is_monochrome || calib.is_monochrome),
         "stage" => String(res.stage),
         "demosaic" => String(res.demosaic),
         "total_ms" => _safe_num(res.total_ms),
@@ -1193,7 +1201,10 @@ function _handle_export(state::ServerState, req::HTTP.Request)
     out_path = if isempty(raw_out)
         ext = fmt == :jpeg ? "jpg" : (fmt == :auto ? "tiff" : String(fmt))
         base = first(splitext(basename(path)))
-        joinpath(state.root_dir, "exports", "$(base)_$(engine)_$(params.demosaic).$(ext)")
+        doc_exp = _get_doc(state, path)
+        calib_exp = _get_calib(state, path, doc_exp)
+        dm_tag = (engine == :julia && calib_exp.is_monochrome) ? "mono" : string(params.demosaic)
+        joinpath(state.root_dir, "exports", "$(base)_$(engine)_$(dm_tag).$(ext)")
     else
         expanded = expanduser(raw_out)
         full = isabspath(expanded) ? expanded : joinpath(state.root_dir, expanded)

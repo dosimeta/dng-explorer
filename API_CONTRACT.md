@@ -109,6 +109,9 @@ Response `200 OK`:
     "raw_width": 5984,
     "raw_height": 4000,
     "bits_per_sample": 16,
+    "is_monochrome": false,
+    "photometric": 32803,
+    "samples_per_pixel": 1,
     "cfa_pattern": "BGGR",
     "compression": "JPEG / Lossless JPEG (7)",
     "black_level": [0.0, 0.0, 0.0, 0.0],
@@ -215,6 +218,9 @@ Response `200 OK`:
   "camera_model": "LEICA Q3",
   "profile_name": "Embedded",
   "dng_version": "1.4.0.0",
+  "is_monochrome": false,
+  "photometric": 32803,
+  "samples_per_pixel": 1,
   "cfa_string": "RGGB",
   "bits_per_sample": 14,
   "black_level": [[1023.0, 1023.0], [1023.0, 1023.0]],
@@ -261,6 +267,7 @@ Response `200 OK`:
   "raw_width": 5984,
   "raw_height": 4000,
   "total_pixels": 23936000,
+  "is_monochrome": false,
   "cfa_string": "BGGR",
   "cfa_pattern": [2, 1, 1, 0],
   "black_level": [[0.0, 0.0], [0.0, 0.0]],
@@ -300,7 +307,7 @@ Response `200 OK`:
   - `X-Image-Height`: rendered pixel height
   - `X-Sensor-Width`: full raw width
   - `X-Sensor-Height`: full raw height
-- Optional `apply_warp=1` applies embedded DNG geometric warp opcodes (`WarpRectilinear` / `WarpFisheye`) for non-Bayer modes (`raw_gray`, `channel_r`, `channel_g1`, `channel_g2`, `channel_b`); ignored for `bayer_color`.
+- Optional `apply_warp=1` applies embedded DNG geometric warp opcodes (`WarpRectilinear` / `WarpFisheye`) for non-Bayer modes (`raw_gray`, `mono`, `channel_r`, `channel_g1`, `channel_g2`, `channel_b`) and for all modes on monochrome LinearRaw sensors; ignored for `bayer_color` on Bayer CFA sensors.
 
 ### `GET /api/dng/raw/probe?file=...&x=100&y=100&mode=bayer_color&apply_warp=0`
 Response `200 OK`:
@@ -337,7 +344,7 @@ Request JSON:
   "preview_max_dim": 1400
 }
 ```
-Note: `apply_warp: true` applies embedded DNG geometric warp opcodes (`WarpRectilinear` / `WarpFisheye`) post-demosaic (stages `demosaic`, `color_matrix`, `final`, and `libraw` comparison); ignored for raw Bayer stages (`raw_norm`, `white_balance`).
+Note: `apply_warp: true` applies embedded DNG geometric warp opcodes (`WarpRectilinear` / `WarpFisheye`) post-demosaic (stages `demosaic`, `color_matrix`, `final`, and `libraw` comparison); ignored for raw Bayer stages (`raw_norm`, `white_balance`). For monochrome LinearRaw DNGs (`is_monochrome: true`), `demosaic` accepts `"none"` (or gracefully bypasses any Bayer algorithm symbol), returning `"demosaic": "none"` and `"is_monochrome": true` with lossless full-resolution neutral grayscale output.
 Response `200 OK` (JSON with base64 PNG + metadata & timings):
 ```json
 {

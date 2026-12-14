@@ -61,6 +61,10 @@ const pipeState = {
   histScale: "linear",
 };
 
+function isMonoSensor() {
+  return Boolean(pipeState.calib?.is_monochrome);
+}
+
 function compareModeLabel(mode) {
   switch (mode) {
     case "julia_rcd": return "Pure-Julia (RCD)";
@@ -68,7 +72,7 @@ function compareModeLabel(mode) {
     case "julia_bilinear": return "Pure-Julia (bilinear)";
     case "julia_malvar": return "Pure-Julia (malvar)";
     case "julia_half": return "Pure-Julia (half 2×2)";
-    case "libraw": return "LibRaw Reference (AHD)";
+    case "libraw": return isMonoSensor() ? "LibRaw Reference (Mono)" : "LibRaw Reference (AHD)";
     case "embedded": return "Embedded Camera JPEG";
     default: return "";
   }
@@ -129,7 +133,7 @@ function updateCompareVisibility() {
   lblRight.classList.toggle("hidden", !isSplit);
 
   const leftName = compareModeLabel(pipeState.compareMode);
-  const rightName = `Pure-Julia (${pipeState.demosaic})`;
+  const rightName = isMonoSensor() ? "Pure-Julia (Monochrome)" : `Pure-Julia (${pipeState.demosaic})`;
   if (isDiff) {
     lblLeft.textContent = `|${leftName} − ${rightName}| × ${pipeState.diffGain}`;
   } else if (isSplit) {
@@ -459,20 +463,24 @@ function renderTimings(timings, totalMs) {
 function redrawOutputHistogram() {
   if (!pipeState.lastHistogram) return;
   const canvas = document.getElementById("pipe-hist-canvas");
-  drawRgbHistogram(canvas, pipeState.lastHistogram, { scale: pipeState.histScale });
+  drawRgbHistogram(canvas, pipeState.lastHistogram, {
+    scale: pipeState.histScale,
+    isMonochrome: isMonoSensor(),
+  });
 }
 
 function buildRenderPayload(overrides = {}) {
+  const mono = isMonoSensor();
   const payload = {
     file: pipeState.fileId,
     engine: "julia",
     stage: pipeState.stage,
-    demosaic: pipeState.demosaic,
-    wb_mode: pipeState.wbMode,
+    demosaic: mono ? "none" : pipeState.demosaic,
+    wb_mode: mono ? "none" : pipeState.wbMode,
     wb_gains: pipeState.wbGains,
     exposure_ev: pipeState.exposureEv,
     apply_baseline_exposure: pipeState.applyBaselineExposure,
-    color_space: pipeState.colorSpace,
+    color_space: mono ? "camera_raw" : pipeState.colorSpace,
     tone_curve: pipeState.toneCurve,
     apply_crop: pipeState.applyCrop,
     apply_warp: Boolean(pipeState.applyWarp && pipeState.calib?.has_warp_opcode),
@@ -527,9 +535,10 @@ async function renderPipeline() {
   const roi = computeTargetRoi();
   pipeState.activeRoi = roi;
 
+  const algoLabel = isMonoSensor() ? "mono" : pipeState.demosaic;
   const modeLabel = roi
-    ? `${pipeState.zoom === 1 ? "1:1" : `${pipeState.zoom * 100}%`} ROI · ${pipeState.demosaic}`
-    : `${pipeState.stage} · ${pipeState.demosaic}`;
+    ? `${pipeState.zoom === 1 ? "1:1" : `${pipeState.zoom * 100}%`} ROI · ${algoLabel}`
+    : `${pipeState.stage} · ${algoLabel}`;
   badge.textContent =
     pipeState.compareMode !== "none"
       ? `Rendering ${modeLabel} vs ${compareModeLabel(pipeState.compareMode)}…`
@@ -689,12 +698,71 @@ function setZoom(newZoom, focusX = null, focusY = null) {
 }
 
 function syncControlsFromState() {
+  const mono = isMonoSensor();
   document.querySelectorAll("#pipeline-stepper .step-btn").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.stage === pipeState.stage);
+    const small = btn.querySelector("small");
+    if (small) {
+      const st = btn.dataset.stage;
+      if (st === "white_balance") small.textContent = mono ? "Bypassed (Mono)" : "AsShot / Custom Gains";
+      else if (st === "demosaic") small.textContent = mono ? "Bypassed (Mono)" : "Bayer → Camera RGB";
+      else if (st === "color_matrix") small.textContent = mono ? "Bypassed (Mono)" : "Camera → Working RGB";
+    }
   });
-  document.getElementById("pipe-demosaic").value = pipeState.demosaic;
-  document.getElementById("pipe-wb-mode").value = pipeState.wbMode;
-  document.getElementById("pipe-custom-wb-box").classList.toggle("hidden", pipeState.wbMode !== "custom");
+
+  const monoBanner = document.getElementById("pipe-mono-banner");
+  if (monoBanner) monoBanner.classList.toggle("hidden", !mono);
+
+  const histTitle = document.getElementById("pipe-hist-title");
+  const histSub = document.getElementById("pipe-hist-subtitle");
+  if (histTitle) histTitle.textContent = mono ? "Output Luminance Histogram" : "Output RGB Histogram";
+  if (histSub) {
+    histSub.textContent = mono
+      ? "256-bin distribution of rendered monochrome luminance"
+      : "256-bin distribution of rendered RGB output";
+  }
+
+  const demosaicSel = document.getElementById("pipe-demosaic");
+  const wbSel = document.getElementById("pipe-wb-mode");
+  const csSel = document.getElementById("pipe-colorspace");
+  const cmpSel = document.getElementById("pipe-compare-mode");
+
+  if (mono) {
+    demosaicSel.value = "none";
+    demosaicSel.disabled = true;
+    wbSel.value = "none";
+    wbSel.disabled = true;
+    csSel.value = "camera_raw";
+    csSel.disabled = true;
+    document.getElementById("pipe-custom-wb-box").classList.add("hidden");
+    if (isJuliaCompare(pipeState.compareMode)) {
+      pipeState.compareMode = "none";
+      pipeState.viewMode = "split";
+      pipeState.lastSecondaryImg = null;
+    }
+  } else {
+    if (pipeState.demosaic === "none") pipeState.demosaic = "malvar";
+    demosaicSel.disabled = false;
+    demosaicSel.value = pipeState.demosaic;
+    wbSel.disabled = false;
+    wbSel.value = pipeState.wbMode;
+    csSel.disabled = false;
+    csSel.value = pipeState.colorSpace;
+    document.getElementById("pipe-custom-wb-box").classList.toggle("hidden", pipeState.wbMode !== "custom");
+  }
+
+  if (cmpSel) {
+    for (const opt of cmpSel.options) {
+      if (isJuliaCompare(opt.value)) {
+        opt.hidden = mono;
+        opt.disabled = mono;
+      } else if (opt.value === "libraw") {
+        opt.textContent = mono ? "LibRaw Reference (Mono)" : "LibRaw Reference (AHD)";
+      }
+    }
+    cmpSel.value = pipeState.compareMode;
+  }
+
   document.getElementById("pipe-wb-r").value = String(pipeState.wbGains[0]);
   document.getElementById("pipe-wb-b").value = String(pipeState.wbGains[2]);
   document.getElementById("pipe-wb-r-val").textContent = Number(pipeState.wbGains[0]).toFixed(2);
@@ -708,26 +776,28 @@ function syncControlsFromState() {
   const warpTxt = document.getElementById("pipe-apply-warp-text");
   if (warpCb && warpLbl) {
     const hasWarp = Boolean(pipeState.calib?.has_warp_opcode);
-    const isBayerStage = pipeState.stage === "raw_norm" || pipeState.stage === "white_balance";
-    const canWarp = hasWarp && !isBayerStage;
+    const isPreWarpStage = pipeState.stage === "raw_norm" || pipeState.stage === "white_balance";
+    const canWarp = hasWarp && !isPreWarpStage;
     warpCb.disabled = !canWarp;
     warpCb.checked = Boolean(pipeState.applyWarp && hasWarp);
     warpLbl.classList.toggle("is-disabled", !canWarp);
     if (!hasWarp) {
       warpLbl.title = "This DNG does not contain an embedded geometric warp opcode";
       if (warpTxt) warpTxt.textContent = "Apply DNG Lens Warp (none in file)";
-    } else if (isBayerStage) {
-      warpLbl.title = "Lens warp is applied post-demosaic (Stages 3–5), not to raw Bayer mosaic stages";
-      if (warpTxt) warpTxt.textContent = "Apply DNG Lens Warp (post-demosaic)";
+    } else if (isPreWarpStage) {
+      warpLbl.title = mono
+        ? "Lens warp is applied at Stages 3–5"
+        : "Lens warp is applied post-demosaic (Stages 3–5), not to raw Bayer mosaic stages";
+      if (warpTxt) warpTxt.textContent = mono ? "Apply DNG Lens Warp (Stages 3–5)" : "Apply DNG Lens Warp (post-demosaic)";
     } else {
-      warpLbl.title = "Apply embedded DNG geometric warp opcode (WarpRectilinear / WarpFisheye) after demosaicing";
+      warpLbl.title = mono
+        ? "Apply embedded DNG geometric warp opcode to the monochrome luminance plane"
+        : "Apply embedded DNG geometric warp opcode (WarpRectilinear / WarpFisheye) after demosaicing";
       if (warpTxt) warpTxt.textContent = "Apply DNG Lens Warp";
     }
   }
-  document.getElementById("pipe-colorspace").value = pipeState.colorSpace;
   document.getElementById("pipe-tone").value = pipeState.toneCurve;
   document.getElementById("pipe-preview-dim").value = String(pipeState.previewMaxDim);
-  document.getElementById("pipe-compare-mode").value = pipeState.compareMode;
   document.getElementById("pipe-diff-gain").value = String(pipeState.diffGain);
   updateZoomUI();
   updateCompareVisibility();

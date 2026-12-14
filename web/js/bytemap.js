@@ -42,7 +42,9 @@ function renderSummaryCards(doc) {
     {
       label: "Sensor Dimensions",
       value: s.raw_width && s.raw_height ? `${s.raw_width} × ${s.raw_height}` : "—",
-      sub: `${mp} MP · ${s.bits_per_sample || "?"}-bit · CFA ${s.cfa_pattern || "?"}`,
+      sub: s.is_monochrome
+        ? `${mp} MP · ${s.bits_per_sample || "?"}-bit · Monochrome (LinearRaw)`
+        : `${mp} MP · ${s.bits_per_sample || "?"}-bit · CFA ${s.cfa_pattern || "?"}`,
     },
     {
       label: "Encoding & Endian",
@@ -50,7 +52,7 @@ function renderSummaryCards(doc) {
       sub: s.compression || "—",
     },
     {
-      label: "Raw CFA Stream",
+      label: s.is_monochrome ? "Raw Monochrome Stream" : "Raw CFA Stream",
       value: formatBytes(rawBytes),
       sub: `${((rawBytes / total) * 100).toFixed(1)}% of ${formatBytes(doc.file_size)}`,
     },
@@ -82,7 +84,9 @@ function renderLegendAndBreakdown(doc) {
   const legendEl = document.getElementById("bytemap-legend");
   const stripEl = document.getElementById("bytemap-breakdown-strip");
   const bd = doc.summary?.byte_breakdown || {};
+  const isMono = Boolean(doc.summary?.is_monochrome);
   const total = Math.max(1, doc.file_size || 1);
+  const catLabel = (cat) => (cat === "raw_data" && isMono ? "Raw Mono" : CATEGORY_LABELS[cat] || cat);
 
   const presentCats = CATEGORY_ORDER.filter((cat) => (bd[cat] || 0) > 0);
 
@@ -91,7 +95,7 @@ function renderLegendAndBreakdown(doc) {
       (cat) => `
       <span class="legend-item">
         <span class="legend-swatch" style="background:${CATEGORY_COLORS[cat] || "#666"}"></span>
-        <span>${escapeHtml(CATEGORY_LABELS[cat] || cat)}</span>
+        <span>${escapeHtml(catLabel(cat))}</span>
       </span>`
     )
     .join("");
@@ -103,7 +107,7 @@ function renderLegendAndBreakdown(doc) {
       return `
         <span class="breakdown-chip">
           <span class="legend-swatch" style="background:${CATEGORY_COLORS[cat] || "#666"}"></span>
-          <span>${escapeHtml(CATEGORY_LABELS[cat] || cat)}:</span>
+          <span>${escapeHtml(catLabel(cat))}:</span>
           <strong>${formatBytes(n)}</strong>
           <span class="muted-sm">(${pct}%)</span>
         </span>`;

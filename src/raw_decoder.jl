@@ -86,6 +86,31 @@ function _compact_bayer_image!(
     return raw
 end
 
+function _compact_mono_image!(
+    raw::Matrix{UInt16},
+    img_ptr::Ptr{NTuple{4, UInt16}},
+    height::Int,
+    width::Int,
+)
+    # Tiled copy from row-major C array (height x width of 4-tuples, channel 1 = monochrome DN)
+    tile = 64
+    ntiles_c = cld(width, tile)
+    Threads.@threads for tc in 0:(ntiles_c - 1)
+        c_start = tc * tile + 1
+        c_end = min(width, c_start + tile - 1)
+        for r_start in 1:tile:height
+            r_end = min(height, r_start + tile - 1)
+            @inbounds for r in r_start:r_end
+                row_base = (r - 1) * width
+                for c in c_start:c_end
+                    raw[r, c] = unsafe_load(img_ptr, row_base + c)[1]
+                end
+            end
+        end
+    end
+    return raw
+end
+
 """
     decode_raw(path::AbstractString; use_cache::Bool=true) -> RawSensorData
 
@@ -160,26 +185,36 @@ function decode_raw(path::AbstractString; use_cache::Bool=true)::RawSensorData
         c10 = ccall((:libraw_COLOR, LibRaw_jll.libraw_r), Cint, (Ptr{Cvoid}, Cint, Cint), lr, Cint(1), Cint(0))
         c11 = ccall((:libraw_COLOR, LibRaw_jll.libraw_r), Cint, (Ptr{Cvoid}, Cint, Cint), lr, Cint(1), Cint(1))
 
-        cfa_pattern = (
-            _libraw_color_to_rgb_index(c00),
-            _libraw_color_to_rgb_index(c01),
-            _libraw_color_to_rgb_index(c10),
-            _libraw_color_to_rgb_index(c11),
-        )
-        cfa_string = _cfa_pattern_to_string(cfa_pattern)
+        all_same_color = (c00 == c01) && (c00 == c10) && (c00 == c11)
+        is_valid_bayer = !all_same_color && (0 <= c00 <= 3) && (0 <= c01 <= 3) && (0 <= c10 <= 3) && (0 <= c11 <= 3)
+        is_monochrome = all_same_color
+
+        cfa_pattern = if is_monochrome
+            (0x00, 0x00, 0x00, 0x00)
+        else
+            (
+                _libraw_color_to_rgb_index(c00),
+                _libraw_color_to_rgb_index(c01),
+                _libraw_color_to_rgb_index(c10),
+                _libraw_color_to_rgb_index(c11),
+            )
+        end
+        cfa_string = is_monochrome ? "Mono" : _cfa_pattern_to_string(cfa_pattern)
 
         # imgdata.image (`ushort (*image)[4]`) is at offset 0 of libraw_data_t
         img_ptr = unsafe_load(Ptr{Ptr{NTuple{4, UInt16}}}(lr))
         img_ptr != C_NULL || error("LibRaw imgdata.image pointer is NULL after libraw_raw2image")
 
         raw = Matrix{UInt16}(undef, iheight, iwidth)
-        if (0 <= c00 <= 3) && (0 <= c01 <= 3) && (0 <= c10 <= 3) && (0 <= c11 <= 3)
+        if is_valid_bayer
             _compact_bayer_image!(
                 raw, img_ptr, iheight, iwidth,
                 Int(c00) + 1, Int(c01) + 1, Int(c10) + 1, Int(c11) + 1,
             )
+        elseif is_monochrome
+            _compact_mono_image!(raw, img_ptr, iheight, iwidth)
         else
-            # Fallback for non-2x2 Bayer layouts (e.g. monochrome or X-Trans)
+            # Fallback for non-2x2 CFA layouts (e.g. X-Trans)
             @inbounds for r in 1:iheight
                 row_base = (r - 1) * iwidth
                 for c in 1:iwidth
@@ -198,6 +233,7 @@ function decode_raw(path::AbstractString; use_cache::Bool=true)::RawSensorData
             iheight,
             rwidth,
             rheight,
+            is_monochrome,
             cfa_pattern,
             cfa_string,
             cmax,
@@ -242,6 +278,29 @@ function _copy_interleaved_rgb!(dst::Array{T, 3}, src_ptr::Ptr{T}, height::Int, 
                     dst[r, c, 1] = unsafe_load(src_ptr, idx0 + 1)
                     dst[r, c, 2] = unsafe_load(src_ptr, idx0 + 2)
                     dst[r, c, 3] = unsafe_load(src_ptr, idx0 + 3)
+                end
+            end
+        end
+    end
+    return dst
+end
+
+function _copy_grayscale_to_rgb!(dst::Array{T, 3}, src_ptr::Ptr{T}, height::Int, width::Int) where {T<:Unsigned}
+    # Copy row-major 1-channel grayscale (width, height) -> column-major neutral RGB (height, width, 3)
+    tile = 64
+    ntiles_c = cld(width, tile)
+    Threads.@threads for tc in 0:(ntiles_c - 1)
+        c_start = tc * tile + 1
+        c_end = min(width, c_start + tile - 1)
+        for r_start in 1:tile:height
+            r_end = min(height, r_start + tile - 1)
+            @inbounds for r in r_start:r_end
+                row_base = (r - 1) * width
+                for c in c_start:c_end
+                    v = unsafe_load(src_ptr, row_base + c)
+                    dst[r, c, 1] = v
+                    dst[r, c, 2] = v
+                    dst[r, c, 3] = v
                 end
             end
         end
@@ -332,21 +391,29 @@ function render_libraw_reference(
         try
             hdr = unsafe_load(Ptr{_LibRawProcessedImageHeader}(mem_ptr))
             hdr.type == _LIBRAW_IMAGE_BITMAP || error("Unexpected LibRaw processed image format: $(hdr.type)")
-            hdr.colors == 3 || error("Expected 3-channel RGB image from LibRaw, got $(hdr.colors) channels")
+            (hdr.colors == 3 || hdr.colors == 1) || error("Expected 1- or 3-channel image from LibRaw, got $(hdr.colors) channels")
             h = Int(hdr.height)
             w = Int(hdr.width)
             bytes_per_sample = Int(hdr.bits) ÷ 8
-            expected_bytes = h * w * 3 * bytes_per_sample
+            expected_bytes = h * w * Int(hdr.colors) * bytes_per_sample
             Int(hdr.data_size) >= expected_bytes || error("LibRaw mem image data_size ($(hdr.data_size)) < expected ($(expected_bytes))")
 
             data_ptr = Ptr{UInt8}(mem_ptr) + sizeof(_LibRawProcessedImageHeader)
             result = if hdr.bits == 8
                 out = Array{UInt8, 3}(undef, h, w, 3)
-                _copy_interleaved_rgb!(out, data_ptr, h, w)
+                if hdr.colors == 1
+                    _copy_grayscale_to_rgb!(out, data_ptr, h, w)
+                else
+                    _copy_interleaved_rgb!(out, data_ptr, h, w)
+                end
                 out
             elseif hdr.bits == 16
                 out = Array{UInt16, 3}(undef, h, w, 3)
-                _copy_interleaved_rgb!(out, Ptr{UInt16}(data_ptr), h, w)
+                if hdr.colors == 1
+                    _copy_grayscale_to_rgb!(out, Ptr{UInt16}(data_ptr), h, w)
+                else
+                    _copy_interleaved_rgb!(out, Ptr{UInt16}(data_ptr), h, w)
+                end
                 out
             else
                 error("Unsupported LibRaw output bit depth: $(hdr.bits)")

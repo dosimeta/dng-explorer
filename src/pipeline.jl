@@ -46,6 +46,31 @@ end
 
 # --- Stage Visualization & Output Histogram ---
 
+function _mono_to_visual_rgb(plane::Matrix{Float32}, apply_srgb::Bool)::Array{Float32, 3}
+    h, w = size(plane)
+    out = Array{Float32, 3}(undef, h, w, 3)
+    if apply_srgb
+        Threads.@threads for c in 1:w
+            @inbounds for r in 1:h
+                v = _srgb_oetf_f32(clamp(plane[r, c], 0.0f0, 1.0f0))
+                out[r, c, 1] = v
+                out[r, c, 2] = v
+                out[r, c, 3] = v
+            end
+        end
+    else
+        Threads.@threads for c in 1:w
+            @inbounds for r in 1:h
+                v = clamp(plane[r, c], 0.0f0, 1.0f0)
+                out[r, c, 1] = v
+                out[r, c, 2] = v
+                out[r, c, 3] = v
+            end
+        end
+    end
+    return out
+end
+
 function _mosaic_to_visual_rgb(mosaic::Matrix{Float32}, pat::NTuple{4, UInt8})::Array{Float32, 3}
     h, w = size(mosaic)
     out = zeros(Float32, h, w, 3)
@@ -198,6 +223,89 @@ function _normalize_downsampled_kernel!(
         end
     end
     return mosaic
+end
+
+function _normalize_mono_downsampled_kernel!(
+    plane::Matrix{Float32},
+    raw_mat::Matrix{UInt16},
+    rx0::Int, ry0::Int,
+    rw0::Int, rh0::Int,
+    bl22::NTuple{4, Float32},
+    inv22::NTuple{4, Float32},
+    lin_f32::Vector{Float32},
+)
+    out_h, out_w = size(plane)
+    has_lin = !isempty(lin_f32)
+    lin_len = length(lin_f32)
+    sx = Float64(rw0) / Float64(out_w)
+    sy = Float64(rh0) / Float64(out_h)
+    bl00, bl01, bl10, bl11 = bl22
+    inv00, inv01, inv10, inv11 = inv22
+
+    Threads.@threads for ox in 1:out_w
+        x0 = clamp(floor(Int, (ox - 1) * sx) + 1, 1, rw0)
+        x1 = clamp(floor(Int, ox * sx), x0, rw0)
+        @inbounds for oy in 1:out_h
+            y0 = clamp(floor(Int, (oy - 1) * sy) + 1, 1, rh0)
+            y1 = clamp(floor(Int, oy * sy), y0, rh0)
+            acc = 0.0f0
+            cnt = 0
+            for ix in x0:x1
+                sc = rx0 + ix
+                cp_odd = (ix & 1) == 0
+                b_e = cp_odd ? bl01 : bl00
+                b_o = cp_odd ? bl11 : bl10
+                i_e = cp_odd ? inv01 : inv00
+                i_o = cp_odd ? inv11 : inv10
+                for iy in y0:y1
+                    dn = Int(raw_mat[ry0 + iy, sc])
+                    v = has_lin ? lin_f32[clamp(dn + 1, 1, lin_len)] : Float32(dn)
+                    if (iy & 1) == 1
+                        acc += clamp((v - b_e) * i_e, 0.0f0, 1.0f0)
+                    else
+                        acc += clamp((v - b_o) * i_o, 0.0f0, 1.0f0)
+                    end
+                    cnt += 1
+                end
+            end
+            plane[oy, ox] = acc / Float32(cnt)
+        end
+    end
+    return plane
+end
+
+function _stage_normalize_mono(
+    raw::RawSensorData,
+    calib::ColorCalibration,
+    rx0::Int, ry0::Int, rw0::Int, rh0::Int,
+    preview_max_dim::Int,
+)::Matrix{Float32}
+    wl = Float32(_effective_white_level(raw, calib))
+    bl00 = Float32(_phase_black_level(calib.black_level, 1, 1))
+    bl01 = Float32(_phase_black_level(calib.black_level, 1, 2))
+    bl10 = Float32(_phase_black_level(calib.black_level, 2, 1))
+    bl11 = Float32(_phase_black_level(calib.black_level, 2, 2))
+    bl22 = (bl00, bl01, bl10, bl11)
+    inv22 = (
+        1.0f0 / max(wl - bl00, 1.0f0),
+        1.0f0 / max(wl - bl01, 1.0f0),
+        1.0f0 / max(wl - bl10, 1.0f0),
+        1.0f0 / max(wl - bl11, 1.0f0),
+    )
+
+    lin_tbl = calib.linearization_table
+    lin_f32 = (lin_tbl !== nothing && !isempty(lin_tbl)) ? Float32.(lin_tbl) : Float32[]
+
+    if preview_max_dim > 0 && max(rw0, rh0) > preview_max_dim
+        scale = Float64(preview_max_dim) / Float64(max(rw0, rh0))
+        out_w = max(2, round(Int, rw0 * scale))
+        out_h = max(2, round(Int, rh0 * scale))
+        plane = Matrix{Float32}(undef, out_h, out_w)
+        return _normalize_mono_downsampled_kernel!(plane, raw.raw, rx0, ry0, rw0, rh0, bl22, inv22, lin_f32)
+    else
+        plane = Matrix{Float32}(undef, rh0, rw0)
+        return _normalize_fullres_kernel!(plane, raw.raw, rx0, ry0, bl22, inv22, lin_f32)
+    end
 end
 
 function _stage_normalize_mosaic(
@@ -1158,6 +1266,91 @@ Executes the educational step-by-step pure-Julia raw conversion pipeline up to `
 (`:raw_norm`, `:white_balance`, `:demosaic`, `:color_matrix`, or `:final`), recording accurate
 per-stage timings and 256-bin RGB output histograms.
 """
+function _run_pipeline_monochrome(
+    raw::RawSensorData,
+    calib::ColorCalibration,
+    params::PipelineParams,
+    rx0::Int, ry0::Int, rw0::Int, rh0::Int,
+    cropped_at_stage1::Bool,
+    should_orient::Bool,
+    t_total_start::UInt64,
+)::PipelineResult
+    timings = Pair{String, Float64}[]
+    sensor_h, sensor_w = size(raw.raw)
+
+    # Stage 1: Linearize + Black/White Normalization (box-averaged if preview_max_dim > 0)
+    t0 = time_ns()
+    plane = _stage_normalize_mono(raw, calib, rx0, ry0, rw0, rh0, params.preview_max_dim)
+    push!(timings, "normalize" => (time_ns() - t0) / 1.0e6)
+
+    if params.stage === :raw_norm
+        img = _mono_to_visual_rgb(plane, true)
+        should_orient && (img = _apply_orientation(img, calib.orientation))
+        hr, hg, hb = _compute_rgb_histograms(img)
+        total_ms = (time_ns() - t_total_start) / 1.0e6
+        return PipelineResult(img, size(img, 2), size(img, 1), params.stage, :none, timings, total_ms, hr, hg, hb)
+    end
+
+    # Stage 2: White Balance (bypassed — monochrome sensor has a single luminance channel)
+    push!(timings, "white_balance (bypassed — mono)" => 0.0)
+    if params.stage === :white_balance
+        img = _mono_to_visual_rgb(plane, true)
+        should_orient && (img = _apply_orientation(img, calib.orientation))
+        hr, hg, hb = _compute_rgb_histograms(img)
+        total_ms = (time_ns() - t_total_start) / 1.0e6
+        return PipelineResult(img, size(img, 2), size(img, 1), params.stage, :none, timings, total_ms, hr, hg, hb)
+    end
+
+    # Stage 3: Demosaicing (bypassed — no Bayer CFA, full native luminance resolution preserved)
+    push!(timings, "demosaic (bypassed — mono)" => 0.0)
+
+    # Optional Stage 3b: DNG OpcodeList Geometric Warp (single luminance plane)
+    if params.apply_warp && params.crop_rect === nothing
+        warps = _extract_warp_opcodes(calib.opcodes)
+        if !isempty(warps)
+            t_w = time_ns()
+            mh, mw = size(plane)
+            plane = _warp_mono_image(
+                plane, warps,
+                Float64(rx0), Float64(ry0), Float64(rw0), Float64(rh0),
+                Float64(rx0), Float64(ry0), Float64(rw0), Float64(rh0),
+                mh, mw, sensor_w, sensor_h,
+            )
+            push!(timings, "lens_warp" => (time_ns() - t_w) / 1.0e6)
+        end
+    end
+
+    rgb = _mono_to_visual_rgb(plane, false)
+    if params.stage === :demosaic
+        should_orient && (rgb = _apply_orientation(rgb, calib.orientation))
+        hr, hg, hb = _compute_rgb_histograms(rgb)
+        total_ms = (time_ns() - t_total_start) / 1.0e6
+        return PipelineResult(rgb, size(rgb, 2), size(rgb, 1), params.stage, :none, timings, total_ms, hr, hg, hb)
+    end
+
+    # Stage 4: Color Matrix Transform (bypassed — neutral monochrome luminance)
+    push!(timings, "color_matrix (bypassed — mono)" => 0.0)
+    if params.stage === :color_matrix
+        should_orient && (rgb = _apply_orientation(rgb, calib.orientation))
+        hr, hg, hb = _compute_rgb_histograms(rgb)
+        total_ms = (time_ns() - t_total_start) / 1.0e6
+        return PipelineResult(rgb, size(rgb, 2), size(rgb, 1), params.stage, :none, timings, total_ms, hr, hg, hb)
+    end
+
+    # Stage 5: Exposure, Tone Mapping, Crop & Orientation
+    t0 = time_ns()
+    _stage_exposure_and_tone!(rgb, calib, params)
+    if params.apply_crop && params.crop_rect === nothing && !cropped_at_stage1
+        rgb = _apply_default_crop(rgb, raw, calib)
+    end
+    should_orient && (rgb = _apply_orientation(rgb, calib.orientation))
+    push!(timings, "tone_curve ($(params.tone_curve))" => (time_ns() - t0) / 1.0e6)
+
+    hr, hg, hb = _compute_rgb_histograms(rgb)
+    total_ms = (time_ns() - t_total_start) / 1.0e6
+    return PipelineResult(rgb, size(rgb, 2), size(rgb, 1), params.stage, :none, timings, total_ms, hr, hg, hb)
+end
+
 function run_pipeline(
     raw::RawSensorData,
     calib::ColorCalibration,
@@ -1165,7 +1358,7 @@ function run_pipeline(
 )::PipelineResult
     params.stage in (:raw_norm, :white_balance, :demosaic, :color_matrix, :final) ||
         throw(ArgumentError("Unsupported pipeline stage: $(params.stage)"))
-    params.demosaic in (:half, :bilinear, :malvar, :hamilton_adams, :rcd) ||
+    params.demosaic in (:none, :half, :bilinear, :malvar, :hamilton_adams, :rcd) ||
         throw(ArgumentError("Unsupported demosaic algorithm: $(params.demosaic)"))
     params.wb_mode in (:as_shot, :none, :custom) ||
         throw(ArgumentError("Unsupported wb_mode: $(params.wb_mode)"))
@@ -1232,6 +1425,12 @@ function run_pipeline(
     end
 
     should_orient = (params.crop_rect === nothing && calib.orientation in 2:8)
+
+    if raw.is_monochrome || calib.is_monochrome
+        return _run_pipeline_monochrome(
+            raw, calib, params, rx0, ry0, rw0, rh0, cropped_at_stage1, should_orient, t_total_start,
+        )
+    end
 
     # Stage 1: Linearize + Black/White Normalization
     t0 = time_ns()
@@ -1512,12 +1711,14 @@ function render_pipeline_roi(
     warps = (params.apply_warp && params.stage in (:demosaic, :color_matrix, :final)) ?
         _extract_warp_opcodes(calib.opcodes) : _WarpOpcode[]
 
+    is_mono = raw.is_monochrome || calib.is_monochrome
+
     if !isempty(warps)
         t0 = time_ns()
         px0, py0, pw, ph = _warp_source_bbox(warps, sx0, sy0, sw, sh, sensor_w, sensor_h; pad=8)
         roi_params = PipelineParams(
             stage = :demosaic,
-            demosaic = params.demosaic,
+            demosaic = is_mono ? :none : params.demosaic,
             wb_mode = params.wb_mode,
             wb_gains = params.wb_gains,
             exposure_ev = params.exposure_ev,
@@ -1532,24 +1733,38 @@ function render_pipeline_roi(
         res_dm = run_pipeline(raw, calib, roi_params)
         timings = copy(res_dm.timings_ms)
         src_rgb = res_dm.image
-        if params.demosaic === :half
+        if !is_mono && params.demosaic === :half
             src_rgb = _upscale_2x_nearest(src_rgb, ph, pw)
         end
 
         t_w = time_ns()
-        img = _warp_rgb_image(
-            src_rgb, warps,
-            Float64(px0), Float64(py0), Float64(pw), Float64(ph),
-            Float64(sx0), Float64(sy0), Float64(sw), Float64(sh),
-            sh, sw, sensor_w, sensor_h,
-        )
+        img = if is_mono
+            warped_plane = _warp_mono_image(
+                copy(@view src_rgb[:, :, 1]), warps,
+                Float64(px0), Float64(py0), Float64(pw), Float64(ph),
+                Float64(sx0), Float64(sy0), Float64(sw), Float64(sh),
+                sh, sw, sensor_w, sensor_h,
+            )
+            _mono_to_visual_rgb(warped_plane, false)
+        else
+            _warp_rgb_image(
+                src_rgb, warps,
+                Float64(px0), Float64(py0), Float64(pw), Float64(ph),
+                Float64(sx0), Float64(sy0), Float64(sw), Float64(sh),
+                sh, sw, sensor_w, sensor_h,
+            )
+        end
         push!(timings, "lens_warp" => (time_ns() - t_w) / 1.0e6)
 
         if params.stage === :color_matrix || params.stage === :final
-            t_cm = time_ns()
-            is_final = (params.stage === :final)
-            _stage_color_matrix!(img, calib, params.color_space, !is_final)
-            push!(timings, "color_matrix ($(params.color_space))" => (time_ns() - t_cm) / 1.0e6)
+            if is_mono
+                push!(timings, "color_matrix (bypassed — mono)" => 0.0)
+            else
+                t_cm = time_ns()
+                is_final = (params.stage === :final)
+                _stage_color_matrix!(img, calib, params.color_space, !is_final)
+                push!(timings, "color_matrix ($(params.color_space))" => (time_ns() - t_cm) / 1.0e6)
+            end
         end
         if params.stage === :final
             t_tc = time_ns()
@@ -1561,7 +1776,7 @@ function render_pipeline_roi(
         end
         hr, hg, hb = _compute_rgb_histograms(img)
         total_ms = (time_ns() - t0) / 1.0e6
-        return PipelineResult(img, size(img, 2), size(img, 1), params.stage, params.demosaic, timings, total_ms, hr, hg, hb)
+        return PipelineResult(img, size(img, 2), size(img, 1), params.stage, is_mono ? :none : params.demosaic, timings, total_ms, hr, hg, hb)
     end
 
     # Even-aligned 8px margin strictly inside valid crop box (protects 5x5 Malvar / 7x7 RCD & avoids junk borders)
@@ -1595,7 +1810,7 @@ function render_pipeline_roi(
     img = res.image
 
     # Keep :half demosaic at matching 1:1 sensor footprint (2x2 superpixel blocks) for exact split/diff alignment
-    if params.demosaic === :half && params.stage in (:demosaic, :color_matrix, :final)
+    if !is_mono && params.demosaic === :half && params.stage in (:demosaic, :color_matrix, :final)
         img = _upscale_2x_nearest(img, ph, pw)
     end
 
